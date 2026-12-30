@@ -35,7 +35,6 @@ impl fmt::Debug for Prepared {
 impl Drop for Prepared {
     fn drop(&mut self) {
         self.0.as_mut_slice().zeroize();
-
     }
 }
 

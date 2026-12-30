@@ -156,3 +156,80 @@ fn merge_pair(base: &mut Vec<(RawValue, RawValue)>, key: &RawValue, value: &RawV
         None => base.push((key.clone(), value.clone())),
     }
 }
+
+fn directive(node: &RawValue) -> Option<Vec<String>> {
+    match node.get(EXTENDS_KEY) {
+        Some(RawValue::Str(target)) => Some(target.split('.').map(str::to_string).collect()),
+        _ => None,
+    }
+}
+
+fn raw_at<'raw>(root: &'raw RawValue, path: &[String]) -> Option<&'raw RawValue> {
+    path.iter().try_fold(root, |node, key| node.get(key))
+}
+
+pub(crate) fn origin(root: &RawValue, path: &[String]) -> Option<Vec<String>> {
+    find(root, root, &[], path)
+}
+
+fn find(
+    root: &RawValue,
+    node: &RawValue,
+    prefix: &[String],
+    rest: &[String],
+) -> Option<Vec<String>> {
+    let Some((key, deeper)) = rest.split_first() else {
+        return Some(prefix.to_vec());
+    };
+    if let Some(child) = node.get(key).filter(|_| key != EXTENDS_KEY) {
+        let path = [prefix, std::slice::from_ref(key)].concat();
+        if let Some(found) = find(root, child, &path, deeper) {
+            return Some(found);
+        }
+        if !matches!(child, RawValue::Map(_)) {
+            return None;
+        }
+    }
+    let target = directive(node)?;
+    find(root, raw_at(root, &target)?, &target, rest)
+}
+
+pub(crate) fn base_path(root: &RawValue, path: &[String]) -> Option<Vec<String>> {
+    base(root, root, &[], path)
+}
+
+fn base(
+    root: &RawValue,
+    node: &RawValue,
+    prefix: &[String],
+    rest: &[String],
+) -> Option<Vec<String>> {
+    let Some((key, deeper)) = rest.split_first() else {
+        let target = directive(node)?;
+        return find(root, raw_at(root, &target)?, &target, &[]);
+    };
+    if let Some(child) = node.get(key).filter(|_| key != EXTENDS_KEY) {
+        let path = [prefix, std::slice::from_ref(key)].concat();
+        if let Some(found) = base(root, child, &path, deeper) {
+            return Some(found);
+        }
+        if !matches!(child, RawValue::Map(_)) {
+            return None;
+        }
+    }
+    let target = directive(node)?;
+    find(root, raw_at(root, &target)?, &target, rest)
+}
+
+pub(crate) fn written_keys(root: &RawValue, path: &[String]) -> Vec<String> {
+    match raw_at(root, path) {
+        Some(RawValue::Map(pairs)) => pairs
+            .iter()
+            .filter_map(|(key, _)| match key {
+                RawValue::Str(name) if name != EXTENDS_KEY => Some(name.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}

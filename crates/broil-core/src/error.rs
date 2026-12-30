@@ -10,8 +10,6 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::tokens::TokenizeError;
-
 /// Exit-status class for a Broil-detected error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorClass {
@@ -231,24 +229,6 @@ pub enum SchemaError {
     NonMappingSection {
         key_path: String,
     },
-    /// A nested alias group mapping is empty.
-    EmptyAliasGroup {
-        key_path: String,
-    },
-    /// An alias path segment is empty, contains `.`, or begins with `-`.
-    InvalidAliasPathSegment {
-        key_path: String,
-        segment: String,
-    },
-    /// An alias command failed tokenization.
-    AliasTokenization {
-        key_path: String,
-        error: TokenizeError,
-    },
-    /// An alias command produced zero tokens.
-    EmptyAliasTokenList {
-        key_path: String,
-    },
     /// A configured env-var name is owned by the interactive-shell prompt
     /// mechanism (`BROIL_PROMPT_NAMES`, `BROIL_PS1_BASE`,
     /// `BROIL_LAST_STATUS`); these are not among the reserved names.
@@ -278,15 +258,6 @@ pub enum SchemaError {
     InvalidK3sValue {
         key_path: String,
         expected: String,
-    },
-    /// Application catalog failure, without rejected scalar values.
-    InvalidApplicationValue {
-        key_path: String,
-        expected: String,
-    },
-    AmbiguousImageDefinition {
-        first: String,
-        second: String,
     },
     /// A remote configuration reference cannot be resolved in its scope.
     UnknownRemoteReference {
@@ -333,18 +304,6 @@ impl fmt::Display for SchemaError {
             SchemaError::NonMappingSection { key_path } => {
                 write!(f, "section {key_path} must be a mapping or null")
             }
-            SchemaError::EmptyAliasGroup { key_path } => {
-                write!(f, "alias group {key_path} must not be empty")
-            }
-            SchemaError::InvalidAliasPathSegment { key_path, segment } => {
-                write!(f, "invalid alias path segment {segment} under {key_path}")
-            }
-            SchemaError::AliasTokenization { key_path, error } => {
-                write!(f, "alias command at {key_path} failed to tokenize: {error}")
-            }
-            SchemaError::EmptyAliasTokenList { key_path } => {
-                write!(f, "alias command at {key_path} has no tokens")
-            }
             SchemaError::PromptOwnedEnvVarName { key_path, name } => {
                 write!(
                     f,
@@ -365,18 +324,6 @@ impl fmt::Display for SchemaError {
             }
             SchemaError::InvalidK3sValue { key_path, expected } => {
                 write!(f, "k3s config value at {key_path} must be {expected}")
-            }
-            SchemaError::InvalidApplicationValue { key_path, expected } => {
-                write!(
-                    f,
-                    "application config value at {key_path} must be {expected}"
-                )
-            }
-            SchemaError::AmbiguousImageDefinition { first, second } => {
-                write!(
-                    f,
-                    "ambiguous image catalog definitions at {first} and {second}"
-                )
             }
             SchemaError::UnknownRemoteReference { key_path, target } => {
                 write!(
@@ -399,10 +346,7 @@ impl std::error::Error for SchemaError {}
 /// A CLI usage error (exit `2`).
 ///
 /// Token-carrying fields hold lossily-rendered argv tokens: they are
-/// diagnostic text, never re-parsed. `chain` fields carry consumed alias
-/// or executable command chains as space-joined strings; consumed
-/// segments are valid UTF-8, though segment boundaries are not
-/// recoverable when segments contain spaces.
+/// diagnostic text, never re-parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UsageError {
     K3s {
@@ -430,47 +374,11 @@ pub enum UsageError {
         option: String,
         value: String,
     },
-    ImageConflictingOptions {
-        first: String,
-        second: String,
-    },
-    ImageUnexpectedOperand {
-        path: String,
-        token: String,
-    },
-    /// No command-or-alias token remains after global options.
+    /// No command token remains after global options.
     AbsentCommand,
-    /// The command-or-alias token matched nothing after all resolution
-    /// stages.
+    /// The command token names no built-in command.
     UnknownCommand {
         token: String,
-    },
-    /// A matched alias group ran out of CLI tokens before reaching a
-    /// leaf.
-    IncompleteAliasGroup {
-        chain: String,
-    },
-    /// A matched alias group has no child alias named by the next CLI
-    /// token.
-    UnknownAliasChain {
-        chain: String,
-        token: String,
-    },
-    /// A matched executable command group ran out of CLI tokens before
-    /// reaching an executable command.
-    IncompleteExecutableGroup {
-        chain: String,
-    },
-    /// A matched executable command group has no eligible child named by
-    /// the next CLI token.
-    UnknownExecutableChain {
-        chain: String,
-        token: String,
-    },
-    /// An expanded alias target matched neither a built-in command nor
-    /// an eligible executable command.
-    ExpandedAliasTargetUnknown {
-        target: String,
     },
     /// Built-in `run` selected with no `<script>` operand.
     MissingRunScript,
@@ -629,33 +537,9 @@ impl fmt::Display for UsageError {
             UsageError::ImageInvalidValue { option, value } => {
                 write!(f, "invalid image {option} value {value}")
             }
-            UsageError::ImageConflictingOptions { first, second } => {
-                write!(f, "image options {first} and {second} cannot be combined")
-            }
-            UsageError::ImageUnexpectedOperand { path, token } => {
-                write!(f, "unexpected image {path} operand {token}")
-            }
             UsageError::AbsentCommand => f.write_str("missing command"),
             UsageError::UnknownCommand { token } => {
                 write!(f, "unknown command {token}")
-            }
-            UsageError::IncompleteAliasGroup { chain } => {
-                write!(f, "incomplete alias group {chain}")
-            }
-            // The chain and the unknown child appear in distinctly named
-            // roles: alias path segments may themselves contain spaces,
-            // so a plain join would lose the boundary between them.
-            UsageError::UnknownAliasChain { chain, token } => {
-                write!(f, "alias group {chain} has no child alias {token}")
-            }
-            UsageError::IncompleteExecutableGroup { chain } => {
-                write!(f, "incomplete executable command group {chain}")
-            }
-            UsageError::UnknownExecutableChain { chain, token } => {
-                write!(f, "executable command group {chain} has no child {token}")
-            }
-            UsageError::ExpandedAliasTargetUnknown { target } => {
-                write!(f, "unknown expanded alias target {target}")
             }
             UsageError::MissingRunScript => f.write_str("missing <script> after run"),
             UsageError::MissingEnvName => f.write_str("missing <name> after env"),
@@ -837,12 +721,9 @@ impl fmt::Display for RemoteError {
 impl std::error::Error for RemoteError {}
 
 /// A child-execution failure for child-launching commands: execution-environment
-/// resolution, script lookup, spawn/wait/status-decode failures, and
-/// executable command directory and group failures. Built-in `run` constructs
-/// these; `env` and executable commands
-/// reuse `UnknownEnvironment` and `Spawn`, and the executable command
-/// directory variants mirror the fragment-directory twins in
-/// `ConfigError`. All variants are runtime errors (exit `1`).
+/// resolution, script lookup and spawn/wait/status-decode failures. Built-in
+/// `run` constructs these; `env` reuses `UnknownEnvironment` and `Spawn`.
+/// All variants are runtime errors (exit `1`).
 ///
 /// Name-carrying fields hold lossily-rendered diagnostics, never
 /// re-parsed. `Spawn` renders its carried message as the whole
@@ -863,14 +744,6 @@ pub enum ExecutionError {
     Rcfile { message: String },
     /// Already-redacted export-resolution failure; never carries a secret value.
     Injection { message: String },
-    /// `broil/bin` exists but does not resolve to a directory, including
-    /// an unresolvable symlink.
-    ExecutableDirNotDirectory { path: PathBuf },
-    /// `broil/bin` cannot be inspected, read, or searched.
-    ExecutableDirUnreadable { path: PathBuf, message: String },
-    /// A matched executable command group's entries cannot be enumerated
-    /// when the resolution walk requires them.
-    ExecutableGroupUnenumerable { path: PathBuf, message: String },
 }
 
 impl ExecutionError {
@@ -892,27 +765,6 @@ impl fmt::Display for ExecutionError {
             ExecutionError::Spawn { message } => f.write_str(message),
             ExecutionError::Rcfile { message } => f.write_str(message),
             ExecutionError::Injection { message } => write!(f, "secret injection: {message}"),
-            ExecutionError::ExecutableDirNotDirectory { path } => {
-                write!(
-                    f,
-                    "executable command directory {} exists but is not a usable directory",
-                    path.display()
-                )
-            }
-            ExecutionError::ExecutableDirUnreadable { path, message } => {
-                write!(
-                    f,
-                    "cannot read executable command directory {}: {message}",
-                    path.display()
-                )
-            }
-            ExecutionError::ExecutableGroupUnenumerable { path, message } => {
-                write!(
-                    f,
-                    "cannot read executable command group {}: {message}",
-                    path.display()
-                )
-            }
         }
     }
 }

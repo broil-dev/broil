@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "status": "unadopted-feasibility-candidate",
+  "status": "shipped-release-profile",
   "platform": "linux/amd64",
   "host": "Ubuntu 24.04/systemd",
   "normal_install_versions": [
@@ -111,5 +111,5 @@
       }
     ]
   },
-  "qualification": "Official upstream artifact admission only; full lifecycle, component, custody and advisory-boundary evidence is required before profile adoption."
+  "description": "The K3s profile this release ships: the unchanged official upstream files pinned here."
 }

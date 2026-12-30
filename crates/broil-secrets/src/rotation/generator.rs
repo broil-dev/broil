@@ -93,7 +93,6 @@ fn buffer(len: usize) -> Result<Zeroizing<Vec<u8>>> {
 }
 fn random(len: usize) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = buffer(len)?;
-
     getrandom::fill(&mut bytes).map_err(|_| Error::class("randomness unavailable"))?;
     Ok(bytes)
 }

@@ -3476,7 +3476,11 @@ fn plan_job(
         machine: machine.name.clone(),
         address: machine.address.clone(),
         port: machine.port,
-        target_alias: crate::alias::target_alias(root, &inventory.environment, &machine.name),
+        target_alias: crate::alias::target_alias(
+            root,
+            inventory.machine_trust_environment(&machine.name),
+            &machine.name,
+        ),
         route: machine.route.clone(),
         jump,
         canonical_profile: machine.canonical_profile.clone(),
@@ -3532,9 +3536,11 @@ fn plan_provision_jump(
 ) -> ProvisionJump {
     let alias = match jump.scope {
         JumpScope::Root => crate::alias::root_jump_alias(root, &jump.name),
-        JumpScope::Environment => {
-            crate::alias::env_jump_alias(root, &inventory.environment, &jump.name)
-        }
+        JumpScope::Environment => crate::alias::env_jump_alias(
+            root,
+            inventory.jump_trust_environment(&jump.name),
+            &jump.name,
+        ),
     };
     ProvisionJump {
         name: jump.name.clone(),

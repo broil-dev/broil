@@ -1,0 +1,76 @@
+# PostgreSQL and Redis, each on a hostPath data directory of the environment, on the node that broil.yaml labels
+# reference.test/data=true. Only pods labelled reference.test/db-client=true may connect to them.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: data-clients, namespace: ${REFERENCE_NAMESPACE}}
+spec:
+  podSelector: {matchLabels: {reference.test/tier: data}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {reference.test/db-client: "true"}}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: postgres, namespace: ${REFERENCE_NAMESPACE}}
+spec:
+  selector: {app: postgres}
+  ports: [{port: 5432}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: postgres, namespace: ${REFERENCE_NAMESPACE}}
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector: {matchLabels: {app: postgres}}
+  template:
+    metadata: {labels: {app: postgres, reference.test/tier: data}}
+    spec:
+      nodeSelector: {reference.test/data: "true"}
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:16.11-bookworm@sha256:a2420e9555e2224583fe84d0bb3f0b967e69354ae3a0be55a9c14e251388c4eb
+          env:
+            - {name: POSTGRES_USER, value: reference}
+            - {name: POSTGRES_DB, value: reference}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: reference-db, key: password}}
+          ports: [{containerPort: 5432}]
+          readinessProbe:
+            exec: {command: [pg_isready, -U, reference, -d, reference]}
+            periodSeconds: 2
+          volumeMounts: [{name: data, mountPath: /var/lib/postgresql/data}]
+      volumes:
+        - name: data
+          hostPath: {path: /var/lib/reference/${REFERENCE_ENV}/postgres, type: DirectoryOrCreate}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis, namespace: ${REFERENCE_NAMESPACE}}
+spec:
+  selector: {app: redis}
+  ports: [{port: 6379}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: redis, namespace: ${REFERENCE_NAMESPACE}}
+spec:
+  serviceName: redis
+  replicas: 1
+  selector: {matchLabels: {app: redis}}
+  template:
+    metadata: {labels: {app: redis, reference.test/tier: data}}
+    spec:
+      nodeSelector: {reference.test/data: "true"}
+      containers:
+        - name: redis
+          image: docker.io/library/redis:7.4.7-bookworm@sha256:976ab0f0939b78c06d802bcd3bea44c5142ea9a756a57b861e08819817f768c8
+          args: [--appendonly, "yes"]
+          ports: [{containerPort: 6379}]
+          readinessProbe:
+            exec: {command: [redis-cli, ping]}
+            periodSeconds: 2
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes:
+        - name: data
+          hostPath: {path: /var/lib/reference/${REFERENCE_ENV}/redis, type: DirectoryOrCreate}

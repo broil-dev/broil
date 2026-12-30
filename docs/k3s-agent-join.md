@@ -9,17 +9,22 @@ service readiness.
 
 ## Before joining
 
-Start in the selected Broil project with `BROIL_ENV` set. The first server and
+Start in the selected Broil project and run each command in the target's
+origin environment, with `broil env <environment>`. The first server and
 any other declared servers must have completed their joins. Keep the original
 member declaration, trusted routes, endpoint, bootstrap assets and owned state.
-Each agent needs a completed bootstrap generation, no foreign K3s installation,
-and protected `agent-token` references and matching pinned action profiles on
-the source and destination. The first server remains the fixed source. See
+Each agent needs the tools Broil runs, the airgap images that create copied
+into K3s's images directory, no foreign K3s installation, and protected
+`agent-token` references and matching pinned action profiles on the source and
+destination. The first server remains the fixed source. See
 [host preparation](k3s-bootstrap.md) and [server joining](k3s-server-join.md).
 
-Public [create](k3s-operations.md#create-and-reconcile) prepares the hosts and
+Public [create](k3s-operations.md#create-and-its-stages) prepares the hosts and
 sequences the complete declared membership. These individual join commands
 require an existing Broil-owned cluster and never adopt an unowned installation.
+Members are joined, never removed or replaced: a member declared after
+creation is a declaration change, which only an approved
+[recreate](k3s-create.md#recreate-the-target) adopts.
 
 ## Join the next agent
 
@@ -29,20 +34,20 @@ inventory `machine`. Find it by [inspecting the target declaration](k3s.md#inspe
 For example, when the agent's machine is `node-4` and its name is `agent-1`:
 
 ```sh
-BROIL_ENV=lab broil k3s node join demo agent-1 --non-interactive
+broil env lab broil k3s node join demo agent-1 --non-interactive
 ```
 
-Broil checks the original member set and installed prefix, prepares one
-protected source and destination pair, starts the agent service, and confirms
+Broil checks the original member set and installed prefix, writes the agent's
+token file straight into place, starts the agent service, and confirms
 the new node's identity and readiness from the first server. A successful
 single join confirms that agent and all earlier installed members. Repeating
 the same successful join observes the owned installation without restarting
-the agent or preparing new credentials.
+the agent or writing new tokens.
 
 To join all remaining declared agents, use:
 
 ```sh
-BROIL_ENV=lab broil k3s node join-agents demo --non-interactive
+broil env lab broil k3s node join-agents demo --non-interactive
 ```
 
 The batch uses the configured wave width, up to 16. It stops at the first
@@ -54,9 +59,12 @@ to the members that happened to respond.
 ## If a join stops
 
 Use [operation records and recovery](k3s-operations.md) to inspect the
-recorded operation and its outcome. `Unknown` means Broil has not established
-whether an effect or cleanup completed. `operation resume` observes recorded
-participants and effects without replaying a join. Keep the owner and writer
-records intact. Resolve an unavailable node, changed identity, foreign member
-or uncertain effect before starting another wave. A later batch invocation can
-continue a recorded partial wave after its earlier operations have succeeded.
+recorded operation and its outcome. An `interrupted` join, after a lost
+connection, a deadline or a second interrupt, is finished by running the same
+leaf again: `node join-agents` for an agent of a wave, otherwise `node join`
+with that agent. Each step checks the hosts first and does only what is
+missing, so the rerun starts each agent at most once more. `operation show`
+names that command in `recovery.command`. Keep the owner records intact.
+Resolve an unavailable node, changed identity or foreign member before
+starting another wave. A later batch invocation finishes a partial wave and
+keeps its boundary until a fresh wave gate.

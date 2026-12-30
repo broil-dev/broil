@@ -1,14 +1,16 @@
 // Copyright 2026 Broil contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{Refusal, binding::MANIFEST_LIMIT, record, sha256_hex};
-use broil_core::secret::path_safety::{effective_uid, sudo_nonce};
-use rustix::fs::{Mode, OFlags, RenameFlags};
+use super::{Refusal, record, sha256_hex};
+
+const MANIFEST_LIMIT: usize = 4_194_304;
+use broil_core::secret::path_safety::effective_uid;
+use rustix::fs::{Mode, OFlags};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
     fs::File,
-    io::{Read, Write},
+    io::Read,
     os::unix::fs::MetadataExt,
     path::{Component, Path},
 };
@@ -17,6 +19,7 @@ pub const RELEASE_LIMIT: usize = 16_384;
 const RECORD: &str = "release.json";
 const MANIFESTS: &str = "manifests.yaml";
 const TRASH: &str = ".trash";
+const ENVIRONMENTS: &str = "environments";
 
 fn storage(detail: impl Into<String>) -> Refusal {
     Refusal::new("storage", "release", detail)
@@ -166,82 +169,28 @@ fn valid_release_name(name: &str) -> bool {
     })
 }
 
-fn write_private(directory: &File, name: &str, bytes: &[u8]) -> Result<(), Refusal> {
-    let mut file = File::from(
-        rustix::fs::openat(
-            directory,
-            name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(|_| storage(format!("{name} could not be created")))?,
-    );
-    rustix::fs::fchmod(&file, Mode::RUSR | Mode::WUSR)
-        .map_err(|_| storage(format!("{name} could not be created")))?;
-    owned(&file, false)?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|_| storage(format!("{name} could not be written")))
+fn nested(store: &Path) -> bool {
+    store
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == ENVIRONMENTS)
 }
 
-fn remove_temporary(store: &File, name: &str) {
-    if let Ok(fd) = rustix::fs::openat(store, name, DIRECTORY, Mode::empty()) {
-        for child in [RECORD, MANIFESTS] {
-            let _ = rustix::fs::unlinkat(&fd, child, rustix::fs::AtFlags::empty());
+fn admit_environments(directory: &File) -> Result<(), Refusal> {
+    let Some(environments) = child_directory(directory, ENVIRONMENTS)? else {
+        return Err(integrity(format!(
+            "{ENVIRONMENTS} vanished during enumeration"
+        )));
+    };
+    for name in names(&environments, RELEASE_LIMIT)? {
+        if !(name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) {
+            return Err(integrity(format!(
+                "the release store holds an unexplained entry {ENVIRONMENTS}/{name}"
+            )));
         }
+        child_directory(&environments, &name)?;
     }
-    let _ = rustix::fs::unlinkat(store, name, rustix::fs::AtFlags::REMOVEDIR);
-}
-
-pub fn publish(store: &Path, record: &Value, manifests: &[u8]) -> Result<(), Refusal> {
-    let encoded = record::encode(record)?;
-    let name = record["release"].as_str().unwrap_or("");
-    if record["manifests"]["bytes"].as_u64() != Some(manifests.len() as u64)
-        || record["manifests"]["sha256"].as_str() != Some(sha256_hex(&[manifests]).as_str())
-    {
-        return Err(integrity("the record does not describe its manifest bytes"));
-    }
-    let directory = open_store(store)?;
-    let temporary = format!(
-        ".tmp-{}",
-        sudo_nonce().map_err(|_| storage("no randomness for a temporary name"))?
-    );
-    rustix::fs::mkdirat(&directory, temporary.as_str(), Mode::RWXU)
-        .map_err(|_| storage("the release directory could not be created"))?;
-    let staged = (|| {
-        let child = File::from(
-            rustix::fs::openat(&directory, temporary.as_str(), DIRECTORY, Mode::empty())
-                .map_err(|_| storage("the release directory could not be opened"))?,
-        );
-        rustix::fs::fchmod(&child, Mode::RWXU)
-            .map_err(|_| storage("the release directory could not be created"))?;
-        owned(&child, true)?;
-        write_private(&child, MANIFESTS, manifests)?;
-        write_private(&child, RECORD, &encoded)?;
-        child
-            .sync_all()
-            .map_err(|_| storage("the release directory could not be synced"))?;
-        rustix::fs::renameat_with(
-            &directory,
-            temporary.as_str(),
-            &directory,
-            name,
-            RenameFlags::NOREPLACE,
-        )
-        .map_err(|error| match error {
-            rustix::io::Errno::EXIST => integrity(format!("{name} already exists")),
-            _ => storage("the release directory could not be published"),
-        })
-    })();
-    if let Err(refusal) = staged {
-        remove_temporary(&directory, &temporary);
-        return Err(refusal);
-    }
-    directory.sync_all().map_err(|_| {
-        storage(format!(
-            "{name} may exist: the release store could not be synced"
-        ))
-    })
+    Ok(())
 }
 
 pub fn enumerate(store: &Path) -> Result<Vec<Value>, Refusal> {
@@ -250,6 +199,10 @@ pub fn enumerate(store: &Path) -> Result<Vec<Value>, Refusal> {
     for name in names(&directory, RELEASE_LIMIT + 1)? {
         if name == TRASH {
             child_directory(&directory, TRASH)?;
+            continue;
+        }
+        if name == ENVIRONMENTS && !nested(store) {
+            admit_environments(&directory)?;
             continue;
         }
         if !valid_release_name(&name) {
@@ -287,51 +240,4 @@ pub fn enumerate(store: &Path) -> Result<Vec<Value>, Refusal> {
         releases.push(value);
     }
     Ok(releases)
-}
-
-pub fn prune(store: &Path, releases: &[String]) -> Result<(), Refusal> {
-    if releases.is_empty()
-        || matches!(std::fs::symlink_metadata(store), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-    {
-        return Ok(());
-    }
-    let directory = open_store(store)?;
-    match rustix::fs::mkdirat(&directory, TRASH, Mode::RWXU) {
-        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-        Err(_) => return Err(storage("the release trash could not be created")),
-    }
-    let trash =
-        child_directory(&directory, TRASH)?.ok_or_else(|| storage("the release trash vanished"))?;
-    for name in releases {
-        if !valid_release_name(name) {
-            return Err(integrity(format!("{name} is not a release ID")));
-        }
-        match rustix::fs::renameat_with(
-            &directory,
-            name.as_str(),
-            &trash,
-            name.as_str(),
-            RenameFlags::NOREPLACE,
-        ) {
-            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-            Err(_) => return Err(storage(format!("{name} could not be moved to the trash"))),
-        }
-    }
-    let synced = |file: &File| {
-        file.sync_all()
-            .map_err(|_| storage("the release store could not be synced"))
-    };
-    synced(&directory)?;
-    synced(&trash)?;
-    for name in names(&trash, RELEASE_LIMIT)? {
-        if let Some(child) = child_directory(&trash, &name)? {
-            for file in names(&child, 3)? {
-                rustix::fs::unlinkat(&child, file.as_str(), rustix::fs::AtFlags::empty())
-                    .map_err(|_| storage(format!("{name} could not be removed")))?;
-            }
-        }
-        rustix::fs::unlinkat(&trash, name.as_str(), rustix::fs::AtFlags::REMOVEDIR)
-            .map_err(|_| storage(format!("{name} could not be removed")))?;
-    }
-    synced(&trash)
 }

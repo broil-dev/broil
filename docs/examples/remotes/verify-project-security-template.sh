@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Broil contributors
+# SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
 # Replace these hooks with project-owned security checks. Each hook should be a

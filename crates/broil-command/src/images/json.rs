@@ -1,8 +1,6 @@
 // Copyright 2026 Broil contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Borrowed control values with direct-to-zeroizing string decoding.
-//! No library reader, unescape scratch, owned String or formatted parse error.
 
 use super::buffer::Bytes;
 use super::common::{Failure, Result};
@@ -213,16 +211,8 @@ fn skip(input: &[u8], pos: &mut usize, depth: usize, maximum: usize, items: usiz
 }
 
 impl<'a> Value<'a> {
-    pub(crate) fn parse(input: &'a [u8]) -> Result<Self> {
-        Self::parse_bounded(input, 65_536, 16)
-    }
-
     pub(crate) fn parse_bounded(input: &'a [u8], bytes: usize, depth: usize) -> Result<Self> {
         Self::parse_limits(input, bytes, depth, 4096)
-    }
-
-    pub(crate) fn parse_analysis(input: &'a [u8]) -> Result<Self> {
-        Self::parse_limits(input, 16_777_216, 128, 8192)
     }
 
     fn parse_limits(input: &'a [u8], bytes: usize, depth: usize, items: usize) -> Result<Self> {
@@ -280,8 +270,6 @@ impl<'a> Value<'a> {
         self.0 == b"null"
     }
 
-    /// Exact key set, including duplicate escaped-key rejection. Returned
-    /// values borrow the original zeroizing frame; the Vec contains only views.
     pub(crate) fn object(self, fields: &[&[u8]]) -> Result<Vec<Self>> {
         if self.0.first() != Some(&b'{') || fields.len() > 64 {
             return Err(Failure::Protocol);
@@ -405,46 +393,5 @@ impl<'a> Value<'a> {
             }
         }
         Ok(None)
-    }
-
-    /// Compare a private response against an already-public request. No child
-    /// string is promoted into ordinary storage or an error.
-    pub(crate) fn matches(self, expected: &serde_json::Value) -> Result<bool> {
-        use serde_json::Value as Public;
-        match expected {
-            Public::Null => Ok(self.is_null()),
-            Public::Bool(value) => Ok(self.boolean()? == *value),
-            Public::Number(value) => Ok(Some(self.number()?) == value.as_u64()),
-            Public::String(value) => self.equals(value),
-            Public::Array(expected) => {
-                let values = self.array()?;
-                if values.len() != expected.len() {
-                    return Ok(false);
-                }
-                for (value, expected) in values.into_iter().zip(expected) {
-                    if !value.matches(expected)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            Public::Object(expected) => {
-                let values = self.members()?;
-                if values.len() != expected.len() {
-                    return Ok(false);
-                }
-                for (key, value) in values {
-                    let decoded = key.text()?;
-                    let name = std::str::from_utf8(decoded.get()).map_err(|_| Failure::Protocol)?;
-                    let Some(expected) = expected.get(name) else {
-                        return Ok(false);
-                    };
-                    if !value.matches(expected)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-        }
     }
 }

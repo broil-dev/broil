@@ -84,11 +84,7 @@ fn clean_refusal(snapshot: &Snapshot, attempt: &Value) -> bool {
     inspected && refused
 }
 
-pub(super) fn clean_refused(snapshot: &Snapshot) -> bool {
-    !snapshot.attempts.is_empty() && snapshot.attempts.iter().all(|a| clean_refusal(snapshot, a))
-}
-
-pub(super) fn summary(snapshot: &Snapshot) -> Value {
+fn earlier(snapshot: &Snapshot) -> (&'static str, Value) {
     let mut outcome = "succeeded";
     let mut failure = Value::Null;
     let mut unknown = snapshot.attempts.iter().any(|attempt| {
@@ -111,53 +107,12 @@ pub(super) fn summary(snapshot: &Snapshot) -> Value {
         let mut receipt = None;
         let mut undispatched = None;
         let mut dispatched_failure = None;
-        let readonly = matches!(
-            step["action"].as_str(),
-            Some(
-                "bootstrap:inspect-host"
-                    | "bootstrap:inspect-generation"
-                    | "lifecycle:inspect-installation"
-                    | "lifecycle:observe-server"
-                    | "lifecycle:inspect-owned-server"
-                    | "lifecycle:inspect-join"
-                    | "lifecycle:observe-membership"
-                    | "lifecycle:observe-join"
-                    | "lifecycle:inspect-agent"
-                    | "lifecycle:observe-agent-membership"
-                    | "lifecycle:observe-agent"
-                    | "lifecycle:network-inspect-host"
-                    | "lifecycle:network-inspect-objects"
-                    | "lifecycle:ingress-inspect-host"
-                    | "lifecycle:ingress-inspect-objects"
-                    | "lifecycle:cert-manager-inspect-host"
-                    | "lifecycle:cert-manager-inspect-objects"
-                    | "lifecycle:issuer-inspect-objects"
-                    | "lifecycle:certificate-inspect-objects"
-                    | "lifecycle:registry-storage-inspect-storage"
-                    | "lifecycle:registry-storage-inspect-objects"
-                    | "lifecycle:registry-service-inspect-host"
-                    | "lifecycle:registry-service-inspect-objects"
-                    | "lifecycle:registry-endpoint-inspect-objects"
-                    | "lifecycle:registry-auth-inspect-objects"
-                    | "lifecycle:registry-token-inspect-host"
-                    | "lifecycle:registry-token-inspect-objects"
-                    | "lifecycle:registry-replication-inspect-replication"
-                    | "lifecycle:registry-replication-inspect-objects"
-                    | "lifecycle:delivery-inspect-images"
-                    | "lifecycle:delivery-check-closure"
-                    | "lifecycle:delivery-read-origin-log"
-                    | "lifecycle:node-observe-node"
-                    | "lifecycle:node-observe-drain"
-                    | "lifecycle:release-discover-kinds"
-                    | "lifecycle:release-inspect-workloads"
-                    | "lifecycle:release-observe-release"
-                    | "hook:before_apply"
-                    | "hook:health"
-                    | "inspect"
-            )
-        );
+        let readonly = step["action"]
+            .as_str()
+            .is_some_and(super::provenance::receiptless);
         let mut inspected = false;
         let mut failed_read = false;
+        let mut settled = false;
         for observation in &snapshot.observations {
             if observation["attempt"] != step["attempt"]
                 || observation["step"] != step["step"]
@@ -175,6 +130,7 @@ pub(super) fn summary(snapshot: &Snapshot) -> Value {
                         | "server-membership"
                         | "agent-membership"
                         | "network-observation"
+                        | "addon-observation"
                         | "ingress-observation"
                         | "cert-manager-observation"
                         | "issuer-observation"
@@ -189,6 +145,7 @@ pub(super) fn summary(snapshot: &Snapshot) -> Value {
                         | "node-observation"
                         | "member-observation"
                         | "release-observation"
+                        | "reset-observation"
                         | "release-hook"
                         | "inspection"
                 )
@@ -217,6 +174,10 @@ pub(super) fn summary(snapshot: &Snapshot) -> Value {
             }
             if event["type"] == "failure" {
                 failed_read |= readonly && event["outcome"] == "failed";
+                settled |= event["outcome"] == "failed"
+                    && event["completion_unknown"] != true
+                    && event["cleanup_unknown"] != true;
+                unknown |= event["outcome"] == "interrupted";
                 unknown |= event["completion_unknown"] == true;
                 cleanup |= event["cleanup_unknown"] == true;
                 if outcome == "succeeded" && event["outcome"] == "failed" {
@@ -231,6 +192,16 @@ pub(super) fn summary(snapshot: &Snapshot) -> Value {
             Some(receipt)
                 if receipt["outcome"] == "succeeded" && receipt["effect"] == "complete" => {}
             Some(receipt)
+                if receipt["outcome"] == "succeeded"
+                    && receipt["effect"] == "absent"
+                    && matches!(
+                        receipt["action"].as_str(),
+                        Some(
+                            "lifecycle:release-delete-namespaces"
+                                | "lifecycle:release-delete-objects"
+                        )
+                    ) => {}
+            Some(receipt)
                 if receipt["effect"] == "absent"
                     || receipt["effect"] == "partial"
                         && receipt["outcome"] == "failed"
@@ -238,7 +209,9 @@ pub(super) fn summary(snapshot: &Snapshot) -> Value {
                             .as_str()
                             .is_some_and(|a| a.starts_with("lifecycle:delivery-"))
                             || receipt["action"] == "lifecycle:node-evict"
-                            || receipt["action"] == "lifecycle:release-apply-objects") =>
+                            || receipt["action"] == "lifecycle:release-apply-objects"
+                            || receipt["action"] == "lifecycle:release-delete-namespaces"
+                            || receipt["action"] == "lifecycle:release-delete-objects") =>
             {
                 if outcome == "succeeded" {
                     outcome = if receipt["outcome"] == "cancelled" {
@@ -259,6 +232,7 @@ pub(super) fn summary(snapshot: &Snapshot) -> Value {
                 }
             }
             None if readonly && (inspected || failed_read) => {}
+            None if settled => {}
             None => match undispatched {
                 Some(event)
                     if event["outcome"] == "succeeded"
@@ -307,260 +281,143 @@ pub(super) fn summary(snapshot: &Snapshot) -> Value {
             dispatch_failure
         };
     }
-    json!({"operation":snapshot.request["operation"],"created_ms":snapshot.request["created_ms"],"action":snapshot.request["action"],
-        "outcome":outcome,"failure":failure,"completion_unknown":unknown,"cleanup_unknown":cleanup})
+    if outcome == "unknown" {
+        outcome = "interrupted";
+    }
+    (outcome, failure)
 }
 
-fn ingress_services(snapshot: &Snapshot) -> Value {
-    let latest = |member: &Value| {
-        snapshot
-            .observations
-            .iter()
-            .rev()
-            .find(|o| {
-                o["event"]["type"] == "ingress-observation" && o["event"]["member"] == *member
-            })
-            .map(|o| &o["event"])
-    };
-    let Some(objects) = latest(&Value::Null) else {
-        return json!("not-ready");
-    };
-    let entries = snapshot
+fn current(snapshot: &Snapshot) -> (&'static str, Value) {
+    let failure = snapshot
         .observations
         .iter()
-        .find(|o| o["event"]["type"] == "ingress-recipe")
-        .and_then(|o| o["event"]["recipe"]["ingress_members"].as_array());
-    let images = entries
-        .zip(snapshot.request["members"].as_array())
-        .is_some_and(|(entries, members)| {
-            members
-                .iter()
-                .filter(|m| entries.iter().any(|e| e["machine"] == m["machine"]))
-                .all(|m| {
-                    latest(m).is_some_and(|e| {
-                        ["image", "lb_image", "listeners", "forwarding"]
-                            .iter()
-                            .all(|key| e["hosts"][*key]["state"] == "ready")
-                    })
-                })
-        });
-    json!(if objects["services"] == "unobserved" && images {
-        "unobserved"
-    } else {
-        "not-ready"
-    })
-}
-
-fn cert_manager_services(snapshot: &Snapshot) -> Value {
-    let latest = |member: &Value| {
-        snapshot
-            .observations
-            .iter()
-            .rev()
-            .find(|o| {
-                o["event"]["type"] == "cert-manager-observation"
-                    && o["event"]["member"] == *member
-                    && (!member.is_null() || !o["event"]["services"].is_null())
-            })
-            .map(|o| &o["event"])
-    };
-    let images = snapshot.request["members"]
-        .as_array()
-        .is_some_and(|members| {
-            members
-                .iter()
-                .all(|m| latest(m).is_some_and(|e| e["hosts"]["images"]["state"] == "ready"))
-        });
-    json!(
-        if latest(&Value::Null).is_some_and(|e| e["services"] == "unobserved") && images {
-            "unobserved"
+        .map(|o| &o["event"])
+        .find(|e| e["type"] == "failure");
+    if let Some(event) = failure {
+        let outcome = match event["outcome"].as_str() {
+            Some("cancelled") => "cancelled",
+            Some("failed") => "failed",
+            _ => "interrupted",
+        };
+        return (outcome, event["failure"].clone());
+    }
+    let recovered = snapshot
+        .observations
+        .iter()
+        .any(|o| o["event"]["type"] == "recovery");
+    (
+        if recovered {
+            "succeeded"
         } else {
-            "not-ready"
-        }
+            "interrupted"
+        },
+        Value::Null,
     )
 }
 
-fn secret_services(snapshot: &Snapshot, kind: &str) -> Value {
-    let latest = snapshot
-        .observations
-        .iter()
-        .rev()
-        .find(|o| o["event"]["type"] == kind && !o["event"]["services"].is_null());
-    json!(
-        if latest.is_some_and(|o| o["event"]["services"] == "unobserved")
-            && !snapshot
-                .observations
-                .iter()
-                .any(|o| { o["event"]["type"] == "failure" && o["event"]["outcome"] == "failed" })
-        {
-            "unobserved"
-        } else {
-            "not-ready"
-        }
-    )
-}
-
-pub(super) fn token_readiness(snapshot: &Snapshot) -> (Value, Value) {
-    let latest = snapshot.observations.iter().rev().find(|o| {
-        o["event"]["type"] == "registry-token-observation" && !o["event"]["objects"].is_null()
+fn projection(snapshot: &Snapshot) -> (&'static str, Value) {
+    let own_failure = snapshot.observations.iter().any(|o| {
+        !o["step"].is_null()
+            && o["event"]["type"] == "failure"
+            && o["event"].as_object().is_some_and(|e| e.len() == 3)
     });
-    let failed = snapshot
-        .observations
-        .iter()
-        .any(|o| o["event"]["type"] == "failure");
-    let values = super::registry_service::recipe_of("registry-token", snapshot)
-        .and_then(|recipe| super::registry_token::resumed(snapshot, recipe))
-        .unwrap_or(Value::Null);
-    let services = match latest {
-        Some(read)
-            if !failed
-                && read["event"]["registry"]["configuration_sha256"] == values["configuration"] =>
-        {
-            let probed = super::registry_token::probed(&values["principals"]);
-            super::registry_token::readiness(&read["event"], probed)
-        }
-        _ => "not-ready",
-    };
-    let publication = super::registry_token::publication(services, &values["principals"]);
-    (json!(services), json!(publication))
-}
-
-fn certificate_services(snapshot: &Snapshot) -> Value {
-    let latest = snapshot.observations.iter().rev().find(|o| {
-        o["event"]["type"] == "certificate-observation" && !o["event"]["services"].is_null()
-    });
-    json!(if latest.is_some_and(|o| o["event"]["services"] == "ready")
-        && !snapshot
-            .observations
-            .iter()
-            .any(|o| o["event"]["type"] == "failure")
-    {
-        "ready"
+    if snapshot.request["schema"] == 3 || own_failure {
+        current(snapshot)
     } else {
-        "not-ready"
-    })
+        earlier(snapshot)
+    }
 }
 
-fn replication_readiness(snapshot: &Snapshot) -> (Value, Value) {
-    let kind = super::registry_replication::OBSERVATION;
-    let api = snapshot
-        .observations
-        .iter()
-        .rev()
-        .find(|o| o["event"]["type"] == kind && o["event"]["member"].is_null());
-    let hosts: Option<Vec<Value>> = snapshot.request["members"].as_array().and_then(|members| {
-        members
-            .iter()
-            .map(|m| {
-                snapshot
-                    .observations
-                    .iter()
-                    .rev()
-                    .find(|o| {
-                        o["event"]["type"] == kind
-                            && o["event"]["member"]["machine"] == m["machine"]
-                    })
-                    .map(|o| o["event"].clone())
-            })
-            .collect()
-    });
-    let (Some(api), Some(hosts)) = (api, hosts) else {
-        return (json!("unobserved"), json!("unobserved"));
-    };
-    let (storage, services) = super::registry_replication::readiness(&hosts, &api["event"]);
-    let failed = snapshot
-        .observations
-        .iter()
-        .any(|o| o["event"]["type"] == "failure");
-    let state = |value: &str| json!(if failed { "not-ready" } else { value });
-    (state(storage), state(services))
+pub(super) fn summary(snapshot: &Snapshot) -> Value {
+    let (outcome, failure) = projection(snapshot);
+    json!({"operation":snapshot.request["operation"],"created_ms":snapshot.request["created_ms"],
+        "action":snapshot.request["action"],"outcome":outcome,"failure":failure})
 }
 
-fn registry_readiness(snapshot: &Snapshot, family: &str) -> (Value, Value) {
-    let latest = |host: bool| {
-        snapshot.observations.iter().rev().find(|o| {
-            o["event"]["type"] == format!("{family}-observation")
-                && o["event"]["member"].is_null() != host
+fn joined(snapshot: &Snapshot) -> Option<&str> {
+    snapshot
+        .observations
+        .iter()
+        .map(|o| &o["event"])
+        .find(|e| {
+            matches!(
+                e["type"].as_str(),
+                Some("server-join-recipe" | "agent-join-recipe")
+            )
         })
-    };
-    let (Some(host), Some(api)) = (latest(true), latest(false)) else {
-        return (json!("unobserved"), json!("unobserved"));
-    };
-    let hosts = || -> Option<Vec<Value>> {
-        let members = snapshot.request["members"].as_array()?;
-        members
-            .iter()
-            .map(|m| {
-                snapshot
-                    .observations
-                    .iter()
-                    .rev()
-                    .find(|o| {
-                        o["event"]["type"] == format!("{family}-observation")
-                            && o["event"]["member"]["machine"] == m["machine"]
-                    })
-                    .map(|o| o["event"].clone())
-            })
-            .collect()
-    };
-    let version2 = api["event"].get("nodes").is_some();
-    let (services, storage) = if family == "registry-service" && version2 {
-        let Some(hosts) = hosts() else {
-            return (json!("unobserved"), json!("unobserved"));
-        };
-        (
-            super::registry_service::readiness(&hosts, &api["event"]),
-            "unobserved",
-        )
-    } else if family == "registry-service" {
-        super::registry_service::readiness_v1(&host["event"], &api["event"])
-    } else if version2 {
-        let Some(hosts) = hosts() else {
-            return (json!("unobserved"), json!("unobserved"));
-        };
-        let storage: Vec<Value> = hosts.into_iter().map(|h| h["storage"].clone()).collect();
-        (
-            "unobserved",
-            super::registry_storage::readiness(&storage, &api["event"]["nodes"]),
-        )
-    } else {
-        (
-            "unobserved",
-            super::registry_storage::readiness_v1(&host["event"]["storage"], &api["event"]),
-        )
-    };
-    let failed = snapshot
-        .observations
-        .iter()
-        .any(|o| o["event"]["type"] == "failure");
-    let state = |value: &str| {
-        json!(if value == "ready" && failed {
-            "not-ready"
-        } else {
-            value
+        .and_then(|e| e["recipe"]["member"]["member"].as_str())
+        .or_else(|| {
+            snapshot
+                .steps
+                .last()
+                .and_then(|s| s["recipient"]["member"].as_str())
         })
-    };
-    (state(services), state(storage))
 }
 
-fn endpoint_services(snapshot: &Snapshot) -> Value {
-    let Some(latest) = snapshot
-        .observations
-        .iter()
-        .rev()
-        .find(|o| o["event"]["type"] == "registry-endpoint-observation")
-    else {
-        return json!("unobserved");
-    };
-    let failed = snapshot
-        .observations
-        .iter()
-        .any(|o| o["event"]["type"] == "failure");
-    json!(if failed {
-        "not-ready"
-    } else {
-        super::registry_endpoint::readiness(&latest["event"])
-    })
+pub(in crate::k3s) fn finishing_command(
+    action: &str,
+    target: &str,
+    member: Option<&str>,
+    waved: bool,
+) -> String {
+    match (action, member) {
+        (
+            "prepare-hosts"
+            | "prepare-state"
+            | "create-server"
+            | "prepare-server-inputs"
+            | "reconcile-network",
+            _,
+        ) => format!("k3s create {target}"),
+        ("join-agent", _) if waved => format!("k3s node join-agents {target}"),
+        ("join-server" | "join-agent", Some(member)) => {
+            format!("k3s node join {target} {member}")
+        }
+        ("join-agent", None) => format!("k3s node join-agents {target}"),
+        ("reset", _) => format!("k3s plan {target} --action reset --observe"),
+        _ => format!("k3s plan {target} --action recreate --observe"),
+    }
+}
+
+fn recovery(snapshot: &Snapshot, outcome: &str, failure: &Value) -> Value {
+    if outcome != "interrupted" && !(outcome == "failed" && failure == "busy") {
+        return json!({"choice":"none","command":null});
+    }
+    let action = snapshot.request["action"].as_str().unwrap_or("");
+    let target = snapshot.request["scope"]["target"].as_str().unwrap_or("");
+    let recorded = snapshot.observations.iter().rev().find_map(|o| {
+        let event = &o["event"];
+        (event["type"] == "recovery" && event["choice"] == "rerun")
+            .then(|| event["command"].as_str())
+            .flatten()
+    });
+    if let Some(command) = recorded {
+        return json!({"choice":"rerun","command":command});
+    }
+    json!({"choice":"rerun","command":finishing_command(action, target, joined(snapshot), false)})
+}
+
+fn aggregate<'a>(outcomes: impl Iterator<Item = &'a str> + Clone) -> Value {
+    for outcome in [
+        "pending",
+        "running",
+        "interrupted",
+        "cancelled",
+        "failed",
+        "succeeded",
+    ] {
+        if outcomes.clone().any(|o| o == outcome) {
+            return json!(outcome);
+        }
+    }
+    Value::Null
+}
+
+fn read_outcome(value: &Value) -> &str {
+    match value["outcome"].as_str() {
+        Some("unknown") | None => "interrupted",
+        Some(outcome) => outcome,
+    }
 }
 
 pub(in crate::k3s) fn listed(
@@ -575,23 +432,14 @@ pub(in crate::k3s) fn listed(
     let rows = value["operations"].as_array().cloned().unwrap_or_default();
     let all: Vec<&Value> = rows.iter().chain(unlisted).collect();
     value["truncated"] = json!(true);
-    value["completion_unknown"] = json!(all.iter().any(|v| v["completion_unknown"] == true));
-    value["cleanup_unknown"] = json!(all.iter().any(|v| v["cleanup_unknown"] == true));
-    value["outcome"] = json!(if all.iter().any(|v| v["outcome"] == "unknown") {
-        "unknown"
-    } else if all.iter().any(|v| v["outcome"] == "failed") {
-        "failed"
-    } else {
-        "succeeded"
-    });
+    value["outcome"] = aggregate(all.iter().map(|v| read_outcome(v)));
     Ok(value)
 }
 
 pub(in crate::k3s) fn report(scope: &Value, view: &str, snapshots: &[Snapshot]) -> Result<Value> {
     let mut value = json!({"format_version":1,"scope":scope,"view":view,"operation":null,"attempt":null,"action":null,
         "request":null,"attempts":[],"steps":[],"observations":[],"operations":[],"members":[],"resources":[],"readiness":readiness(),
-        "outcome":null,"failure":null,"completion_unknown":false,"cleanup_unknown":false,"truncated":false,
-        "recovery":{"choice":"none","proposal":null}});
+        "outcome":null,"failure":null,"truncated":false,"recovery":{"choice":"none","command":null}});
     if view == "list" {
         let mut summaries: Vec<Value> = snapshots.iter().map(summary).collect();
         summaries.sort_by(|a, b| {
@@ -601,39 +449,26 @@ pub(in crate::k3s) fn report(scope: &Value, view: &str, snapshots: &[Snapshot]) 
                 .then_with(|| a["operation"].as_str().cmp(&b["operation"].as_str()))
         });
         value["truncated"] = json!(summaries.len() > 100);
-        value["completion_unknown"] =
-            json!(summaries.iter().any(|v| v["completion_unknown"] == true));
-        value["cleanup_unknown"] = json!(summaries.iter().any(|v| v["cleanup_unknown"] == true));
-        if !summaries.is_empty() {
-            value["outcome"] = json!(if summaries.iter().any(|v| v["outcome"] == "unknown") {
-                "unknown"
-            } else if summaries.iter().any(|v| v["outcome"] == "failed") {
-                "failed"
-            } else {
-                "succeeded"
-            });
-        }
+        value["outcome"] = aggregate(summaries.iter().map(read_outcome));
         summaries.truncate(100);
         value["operations"] = json!(summaries);
     } else {
         require(snapshots.len() == 1, Failure::Readiness)?;
         let snapshot = &snapshots[0];
-        let current = summary(snapshot);
-        for key in [
-            "operation",
-            "action",
-            "outcome",
-            "failure",
-            "completion_unknown",
-            "cleanup_unknown",
-        ] {
-            value[key] = current[key].clone();
-        }
+        let (outcome, failure) = projection(snapshot);
+        value["operation"] = snapshot.request["operation"].clone();
+        value["action"] = snapshot.request["action"].clone();
+        value["recovery"] = recovery(snapshot, outcome, &failure);
+        value["outcome"] = json!(outcome);
+        value["failure"] = failure;
         value["attempt"] = snapshot
             .attempts
             .last()
             .map_or(Value::Null, |a| a["attempt"].clone());
         value["request"] = snapshot.request.clone();
+        if let Some(request) = value["request"].as_object_mut() {
+            request.remove("environment");
+        }
         value["attempts"] = json!(snapshot.attempts);
         value["steps"] = json!(snapshot.steps);
         value["observations"] = json!(snapshot.observations);
@@ -641,78 +476,71 @@ pub(in crate::k3s) fn report(scope: &Value, view: &str, snapshots: &[Snapshot]) 
         value["resources"] = snapshot.request["resources"].clone();
         for observation in &snapshot.observations {
             let event = &observation["event"];
-            if event["type"] == "network-observation" && event["member"].is_null() {
+            let addons = event["type"] == "addon-observation"
+                || event["type"] == "network-observation" && event["member"].is_null();
+            if addons && snapshot.request["action"] == "reconcile-network" {
                 value["readiness"]["services"] = event["services"].clone();
                 value["readiness"]["storage"] = event["storage"].clone();
             }
-            if event["type"] == "recovery" {
-                value["recovery"] = json!({"choice":event["choice"],"proposal":event["proposal"]});
-            }
-        }
-        if snapshot.request["action"] == "reconcile-ingress" {
-            value["readiness"]["services"] = ingress_services(snapshot);
-        }
-        if snapshot.request["action"] == "reconcile-cert-manager" {
-            value["readiness"]["services"] = cert_manager_services(snapshot);
-        }
-        if snapshot.request["action"] == "reconcile-issuer" {
-            value["readiness"]["services"] = secret_services(snapshot, "issuer-observation");
-        }
-        if snapshot.request["action"] == "reconcile-registry-auth" {
-            value["readiness"]["services"] = secret_services(snapshot, "registry-auth-observation");
-            value["readiness"]["publication"] = json!("not-ready");
-        }
-        if snapshot.request["action"] == "reconcile-certificate" {
-            value["readiness"]["services"] = certificate_services(snapshot);
-        }
-        if snapshot.request["action"] == "reconcile-registry-token" {
-            let (services, publication) = token_readiness(snapshot);
-            value["readiness"]["services"] = services;
-            value["readiness"]["publication"] = publication;
-        }
-        if snapshot.request["action"] == "reconcile-registry-replication" {
-            let (storage, services) = replication_readiness(snapshot);
-            value["readiness"]["storage"] = storage;
-            value["readiness"]["services"] = services;
-            value["readiness"]["publication"] = json!("not-ready");
-        }
-        if super::node::carries(&snapshot.request["action"]) {
-            let (quorum, nodes) = super::node::readiness(snapshot, &value["outcome"]);
-            value["readiness"]["api"] = quorum.clone();
-            value["readiness"]["quorum"] = quorum;
-            value["readiness"]["nodes"] = nodes;
-        }
-        if snapshot.request["action"] == "reconcile-registry-endpoint" {
-            value["readiness"]["services"] = endpoint_services(snapshot);
-            value["readiness"]["publication"] = json!("not-ready");
-        } else if let Some(family) = snapshot.request["action"]
-            .as_str()
-            .and_then(|action| action.strip_prefix("reconcile-"))
-            .filter(|family| matches!(*family, "registry-storage" | "registry-service"))
-        {
-            let (services, storage) = registry_readiness(snapshot, family);
-            value["readiness"]["storage"] = storage;
-            if family == "registry-service" {
-                value["readiness"]["services"] = services;
-                value["readiness"]["publication"] = json!("not-ready");
-            }
-        }
-        if value["outcome"] == "unknown" && value["recovery"]["choice"] == "none" {
-            value["recovery"] = json!({"choice":"observe","proposal":null});
         }
     }
     Ok(value)
 }
 
+pub(in crate::k3s) fn failed(
+    scope: &Value,
+    view: &str,
+    snapshot: Option<&Snapshot>,
+    failure: Failure,
+) -> Result<Value> {
+    let snapshots = snapshot.map(std::slice::from_ref).unwrap_or(&[]);
+    let mut value = report(
+        scope,
+        if snapshots.is_empty() { "list" } else { view },
+        snapshots,
+    )?;
+    value["view"] = json!(view);
+    value["failure"] = json!(failure.name());
+    let interrupted = snapshot.is_some_and(|s| {
+        s.observations.iter().any(|o| {
+            let event = &o["event"];
+            event["type"] == "failure"
+                && (event["outcome"] == "interrupted"
+                    || event["completion_unknown"] == true
+                    || event["cleanup_unknown"] == true)
+        })
+    });
+    let outcome = if interrupted {
+        "interrupted"
+    } else if failure == Failure::Cancelled {
+        "cancelled"
+    } else {
+        "failed"
+    };
+    value["outcome"] = json!(outcome);
+    value["recovery"] = match snapshot {
+        Some(snapshot) => recovery(snapshot, outcome, &value["failure"]),
+        None => json!({"choice":"none","command":null}),
+    };
+    Ok(value)
+}
+
+pub(in crate::k3s) const BOUND: usize = 1_048_576;
+pub(in crate::k3s) const CONVERGENCE_BOUND: usize = 4_194_304;
+
 pub(in crate::k3s) fn render(value: &Value, table: bool) -> Result<Vec<u8>> {
-    struct Bounded(Vec<u8>);
+    render_within(value, table, BOUND)
+}
+
+pub(in crate::k3s) fn render_within(value: &Value, table: bool, bound: usize) -> Result<Vec<u8>> {
+    struct Bounded(Vec<u8>, usize);
     impl Write for Bounded {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             if self
                 .0
                 .len()
                 .checked_add(bytes.len())
-                .is_none_or(|n| n > 1_048_576)
+                .is_none_or(|n| n > self.1)
             {
                 return Err(std::io::Error::other("report bound"));
             }
@@ -723,7 +551,7 @@ pub(in crate::k3s) fn render(value: &Value, table: bool) -> Result<Vec<u8>> {
             Ok(())
         }
     }
-    let mut output = Bounded(Vec::new());
+    let mut output = Bounded(Vec::new(), bound);
     if table {
         for (name, value) in value.as_object().ok_or(Failure::Integrity)? {
             output

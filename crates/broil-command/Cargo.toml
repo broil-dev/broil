@@ -21,7 +21,3 @@ sha2 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
 
 [dev-dependencies]
 tokio = { version = "=1.53.3", features = ["test-util"] }
-
-[[bin]]
-name = "broil-image-client-worker"
-path = "src/image_client_worker.rs"

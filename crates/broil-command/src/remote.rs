@@ -19,7 +19,7 @@ use broil_remote::{
 use serde_json::{Value, json};
 
 pub use broil_remote::Selectors;
-pub use broil_remote::check::RequestedJobs;
+pub use broil_remote::stats::RequestedJobs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputMode {
@@ -53,17 +53,6 @@ pub struct TrustRequest {
     pub known_hosts: Option<PathBuf>,
     pub fingerprint: Option<String>,
     pub replace: bool,
-    pub report: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckRequest {
-    pub selectors: Selectors,
-    pub sudo: bool,
-    pub output: OutputMode,
-    pub jobs: Option<RequestedJobs>,
-    pub fail_fast: bool,
-    pub known_hosts: Option<PathBuf>,
     pub report: Option<PathBuf>,
 }
 
@@ -168,12 +157,6 @@ pub struct TrustOutput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckOutput {
-    pub payload: Vec<u8>,
-    pub status: i32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatsOutput {
     pub payload: Vec<u8>,
     pub status: i32,
@@ -218,15 +201,6 @@ enum KnownHostsLocation {
 
 #[derive(Debug)]
 pub enum TrustCommandError {
-    Usage(UsageError),
-    Runtime {
-        class: FailureClass,
-        diagnostic: String,
-    },
-}
-
-#[derive(Debug)]
-pub enum CheckCommandError {
     Usage(UsageError),
     Runtime {
         class: FailureClass,
@@ -299,17 +273,6 @@ impl std::fmt::Display for TrustCommandError {
 
 impl std::error::Error for TrustCommandError {}
 
-impl std::fmt::Display for CheckCommandError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Usage(error) => error.fmt(f),
-            Self::Runtime { diagnostic, .. } => f.write_str(diagnostic),
-        }
-    }
-}
-
-impl std::error::Error for CheckCommandError {}
-
 impl std::fmt::Display for StatsCommandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -375,15 +338,6 @@ impl std::fmt::Display for ProvisionCommandError {
 }
 
 impl std::error::Error for ProvisionCommandError {}
-
-impl From<TrustCommandError> for CheckCommandError {
-    fn from(error: TrustCommandError) -> Self {
-        match error {
-            TrustCommandError::Usage(error) => Self::Usage(error),
-            TrustCommandError::Runtime { class, diagnostic } => Self::Runtime { class, diagnostic },
-        }
-    }
-}
 
 impl From<TrustCommandError> for StatsCommandError {
     fn from(error: TrustCommandError) -> Self {
@@ -483,27 +437,57 @@ impl From<broil_remote::transfer::TransferRunError> for TransferCommandError {
     }
 }
 
-pub(crate) fn builder_transfer(
+pub(crate) fn pinned_keys(
     project: &LoadedProject,
     inventory: &broil_remote::EffectiveInventory,
+    machine: &EffectiveMachine,
     cwd: &Path,
     env_snapshot: &[(OsString, OsString)],
-    request: &CopyToRequest,
-) -> Result<broil_remote::transfer::TransferJob, FailureClass> {
-    let (_, request) = copy_to_transfer_request(
-        project,
-        Some(OsStr::new(&inventory.environment)),
+) -> Result<(broil_remote::HostKey, Option<broil_remote::HostKey>), FailureClass> {
+    use broil_remote::known_hosts::{AliasState, KnownHostsStore};
+    let location = resolve_known_hosts_location(
+        &project.broil_root,
+        inventory.known_hosts.as_deref(),
         cwd,
         env_snapshot,
-        request,
+        None,
     )
     .map_err(|_| FailureClass::Configuration)?;
-    let mut plan = broil_remote::transfer::plan(&project.broil_root, inventory, &request)
-        .map_err(|_| FailureClass::Configuration)?;
-    if plan.jobs.len() != 1 {
-        return Err(FailureClass::Selector);
+    let store = match location {
+        KnownHostsLocation::Default(home) => KnownHostsStore::open_default(&home),
+        KnownHostsLocation::Override(path) => KnownHostsStore::open_override(&path),
     }
-    Ok(plan.jobs.remove(0))
+    .map_err(|e| e.class())?;
+    let snapshot = store.snapshot().map_err(|e| e.class())?;
+    let pinned = |alias: &str| match snapshot.inspect(alias, false) {
+        Ok(AliasState::Pinned(key)) => Ok(key),
+        Ok(AliasState::Unknown) => Err(FailureClass::UnknownHostKey),
+        Ok(_) => Err(FailureClass::Configuration),
+        Err(error) => Err(error.class()),
+    };
+    let root = &project.broil_root;
+    let host = pinned(&broil_remote::alias::target_alias(
+        root,
+        inventory.machine_trust_environment(&machine.name),
+        &machine.name,
+    ))?;
+    if machine.route == "direct" {
+        return Ok((host, None));
+    }
+    let jump = inventory
+        .jumps
+        .iter()
+        .find(|jump| jump.name == machine.route)
+        .ok_or(FailureClass::Configuration)?;
+    let alias = match jump.scope {
+        broil_remote::JumpScope::Root => broil_remote::alias::root_jump_alias(root, &jump.name),
+        broil_remote::JumpScope::Environment => broil_remote::alias::env_jump_alias(
+            root,
+            inventory.jump_trust_environment(&jump.name),
+            &jump.name,
+        ),
+    };
+    Ok((host, Some(pinned(&alias)?)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -791,116 +775,6 @@ pub fn trust_protected(
         })?;
     }
     Ok(TrustOutput {
-        payload,
-        status: outcome.status(),
-    })
-}
-
-pub fn check(
-    project: &LoadedProject,
-    ambient_environment: Option<&OsStr>,
-    cwd: &Path,
-    env_snapshot: &[(OsString, OsString)],
-    request: &CheckRequest,
-) -> Result<CheckOutput, CheckCommandError> {
-    let inputs = CredentialInputs::borrowed(env_snapshot);
-    let ordinary = ordinary_snapshot(env_snapshot);
-    check_protected(
-        project,
-        ambient_environment,
-        cwd,
-        &ordinary,
-        inputs,
-        request,
-    )
-}
-
-pub fn check_protected(
-    project: &LoadedProject,
-    ambient_environment: Option<&OsStr>,
-    cwd: &Path,
-    env_snapshot: &[(OsString, OsString)],
-    inputs: CredentialInputs,
-    request: &CheckRequest,
-) -> Result<CheckOutput, CheckCommandError> {
-    let inventory = broil_remote::resolve(project, ambient_environment).map_err(|error| {
-        CheckCommandError::Runtime {
-            class: FailureClass::Configuration,
-            diagnostic: error.to_string(),
-        }
-    })?;
-    let selected = broil_remote::select(&inventory, &request.selectors, false)
-        .map_err(CheckCommandError::Usage)?;
-    let location = resolve_known_hosts_location(
-        &project.broil_root,
-        inventory.known_hosts.as_deref(),
-        cwd,
-        env_snapshot,
-        request.known_hosts.as_deref(),
-    )
-    .map_err(CheckCommandError::from)?;
-    let store = match location {
-        KnownHostsLocation::Default(home) => {
-            broil_remote::known_hosts::KnownHostsStore::open_default(&home)
-        }
-        KnownHostsLocation::Override(path) => {
-            broil_remote::known_hosts::KnownHostsStore::open_override(&path)
-        }
-    }
-    .map_err(|error| CheckCommandError::Runtime {
-        class: error.class(),
-        diagnostic: error.to_string(),
-    })?;
-    let auth_profiles = authentication_profiles(&inventory, &selected, false);
-    let privilege_profiles: Vec<_> = selected
-        .iter()
-        .filter(|_| request.sudo)
-        .filter_map(|machine| machine.privilege_profile.as_deref())
-        .collect();
-    let store_context = StoreContext::from_project(project, &inventory.environment, cwd, inputs);
-    let auth_context = broil_remote::auth::AuthContext::from_project(
-        project,
-        &inventory.environment,
-        env_snapshot,
-    )
-    .with_store_context_for_profiles(store_context.clone(), &auth_profiles);
-    let privilege_context = broil_remote::check::PrivilegeContext::from_project(
-        project,
-        &inventory.environment,
-        env_snapshot,
-    )
-    .with_store_context_for_profiles(store_context.clone(), &privilege_profiles);
-    drop(store_context);
-    let backend =
-        broil_remote::check::RusshCheckBackend::new(store, auth_context, privilege_context);
-    let outcome = broil_remote::check::run(
-        &project.broil_root,
-        &inventory,
-        &selected,
-        &broil_remote::check::CheckOptions {
-            sudo: request.sudo,
-            jobs: request.jobs,
-            fail_fast: request.fail_fast,
-        },
-        backend,
-    )
-    .map_err(|error| CheckCommandError::Runtime {
-        class: error.class(),
-        diagnostic: error.to_string(),
-    })?;
-    let payload = match request.output {
-        OutputMode::Table => render_check_table(&outcome),
-        OutputMode::Json => render_check_json(&outcome),
-    };
-    if let Some(path) = &request.report {
-        let report_path = normalize_path(cwd, path);
-        let report = render_check_report(&outcome);
-        write_atomic(&report_path, &report).map_err(|error| CheckCommandError::Runtime {
-            class: FailureClass::TransferPathSafety,
-            diagnostic: format!("cannot write remote check report: {error}"),
-        })?;
-    }
-    Ok(CheckOutput {
         payload,
         status: outcome.status(),
     })
@@ -2249,132 +2123,6 @@ fn render_trust_report(outcome: &broil_remote::trust::TrustOutcome) -> Vec<u8> {
     bytes
 }
 
-fn render_check_table(outcome: &broil_remote::check::CheckOutcome) -> Vec<u8> {
-    let mut output = String::from(
-        "MACHINE\tSCOPE\tSTATUS\toperational_readiness\tsecurity_readiness\toverall_readiness\tFAILURE\tremote_status\tremote_signal\n",
-    );
-    for result in &outcome.results {
-        let failure = result
-            .failure_class
-            .map(FailureClass::as_str)
-            .unwrap_or("-");
-        let remote_status = result
-            .remote_status
-            .map(|status| status.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let remote_signal = result
-            .remote_signal
-            .as_ref()
-            .map(|signal| signal.name.as_str())
-            .unwrap_or("-");
-        output.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            result.machine,
-            result.scope,
-            result.status.as_str(),
-            result.operational_readiness.as_str(),
-            result.security_readiness.as_str(),
-            result.overall_readiness.as_str(),
-            failure,
-            remote_status,
-            remote_signal,
-        ));
-        for probe in &result.probes {
-            output.push_str(&format!(
-                "  probe\t{}\tcategory={}\toutcome={}",
-                probe.probe.as_str(),
-                probe.category.as_str(),
-                probe.outcome.as_str(),
-            ));
-            if let Some(class) = probe.failure_class {
-                output.push_str(&format!("\tfailure_class={}", class.as_str()));
-            }
-            if let Some(status) = probe.remote_status {
-                output.push_str(&format!("\tremote_status={status}"));
-            }
-            if let Some(signal) = &probe.remote_signal {
-                output.push_str(&format!("\tremote_signal={}", signal.name));
-            }
-            if probe.dispatched {
-                output.push_str("\tdispatched=true");
-            }
-            if probe.possible_staging_residue {
-                output.push_str("\tpossible_staging_residue=true");
-            }
-            output.push('\n');
-        }
-    }
-    output.into_bytes()
-}
-
-fn render_check_json(outcome: &broil_remote::check::CheckOutcome) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec(&json!({
-        "environment": &outcome.environment,
-        "scope": &outcome.scope,
-        "results": outcome.results.iter().map(check_result_json).collect::<Vec<_>>(),
-    }))
-    .expect("remote check values always serialize");
-    bytes.push(b'\n');
-    bytes
-}
-
-fn render_check_report(outcome: &broil_remote::check::CheckOutcome) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec(&json!({
-        "command": "remote check",
-        "duration_ms": outcome.duration_millis,
-        "environment": &outcome.environment,
-        "results": outcome.results.iter().map(check_result_json).collect::<Vec<_>>(),
-        "scope": &outcome.scope,
-        "selected_machine_targets": &outcome.selected_machines,
-    }))
-    .expect("remote check report values always serialize");
-    bytes.push(b'\n');
-    bytes
-}
-
-fn check_result_json(result: &broil_remote::check::CheckTargetResult) -> Value {
-    let mut value = json!({
-        "dispatched": result.dispatched,
-        "failure_class": result.failure_class.map(FailureClass::as_str),
-        "machine": &result.machine,
-        "operational_readiness": result.operational_readiness.as_str(),
-        "overall_readiness": result.overall_readiness.as_str(),
-        "possible_staging_residue": result.possible_staging_residue,
-        "probes": result.probes.iter().map(check_probe_json).collect::<Vec<_>>(),
-        "scope": &result.scope,
-        "security_readiness": result.security_readiness.as_str(),
-        "status": result.status.as_str(),
-    });
-    if let Some(status) = result.remote_status {
-        value["remote_status"] = json!(status);
-    }
-    if let Some(signal) = &result.remote_signal {
-        value["remote_signal"] = json!(signal.name);
-    }
-    value
-}
-
-fn check_probe_json(probe: &broil_remote::check::ProbeRecord) -> Value {
-    let mut value = json!({
-        "category": probe.category.as_str(),
-        "dispatched": probe.dispatched,
-        "failure_class": probe.failure_class.map(FailureClass::as_str),
-        "outcome": probe.outcome.as_str(),
-        "possible_staging_residue": probe.possible_staging_residue,
-        "probe": probe.probe.as_str(),
-    });
-    if let Some(diagnostic) = &probe.diagnostic {
-        value["diagnostic"] = json!(diagnostic);
-    }
-    if let Some(status) = probe.remote_status {
-        value["remote_status"] = json!(status);
-    }
-    if let Some(signal) = &probe.remote_signal {
-        value["remote_signal"] = json!(signal.name);
-    }
-    value
-}
-
 fn render_stats_table(outcome: &broil_remote::stats::StatsOutcome) -> Vec<u8> {
     let mut output = String::from(
         "MACHINE\tSTATUS\tFAILURE\tremote_status\tremote_signal\tpossible_staging_residue\n",
@@ -3219,50 +2967,5 @@ fn action_json(action: &EffectivePlanAction) -> Value {
             "when": action.when.as_ref().map(timed_action_json),
         }),
     }
-}
-
-pub(crate) fn argv_backend(
-    project: &LoadedProject,
-    inventory: &broil_remote::EffectiveInventory,
-    machine: &EffectiveMachine,
-    cwd: &Path,
-    env_snapshot: &[(OsString, OsString)],
-    inputs: CredentialInputs,
-) -> Option<broil_remote::exec::RusshExecBackend> {
-    let location = resolve_known_hosts_location(
-        &project.broil_root,
-        inventory.known_hosts.as_deref(),
-        cwd,
-        env_snapshot,
-        None,
-    )
-    .ok()?;
-    let store = match location {
-        KnownHostsLocation::Default(home) => {
-            broil_remote::known_hosts::KnownHostsStore::open_default(&home)
-        }
-        KnownHostsLocation::Override(path) => {
-            broil_remote::known_hosts::KnownHostsStore::open_override(&path)
-        }
-    }
-    .ok()?;
-    let auth_profiles = authentication_profiles(inventory, &[machine], false);
-    let store_context = StoreContext::from_project(project, &inventory.environment, cwd, inputs);
-    let auth_context = broil_remote::auth::AuthContext::from_project(
-        project,
-        &inventory.environment,
-        env_snapshot,
-    )
-    .with_store_context_for_profiles(store_context, &auth_profiles);
-    let privilege_context = broil_remote::exec::PrivilegeContext::from_project(
-        project,
-        &inventory.environment,
-        env_snapshot,
-    );
-    Some(broil_remote::exec::RusshExecBackend::new(
-        store,
-        auth_context,
-        privilege_context,
-    ))
 }
 

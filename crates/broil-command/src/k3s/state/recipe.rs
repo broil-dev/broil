@@ -2,25 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{Failure, Result, Snapshot, canonical, hash, require};
-use crate::k3s::{Cluster, Generation, Operation, Policy, protocol};
+use crate::k3s::{Operation, protocol};
 use serde_json::{Value, json};
 
 fn text(value: &Value) -> Result<&str> {
     value.as_str().ok_or(Failure::Integrity)
 }
 
-fn origin(projection: &Value, name: &str) -> Result<String> {
-    let endpoint = text(&projection["registries"][name]["declaration"]["endpoint"])?;
-    let endpoint = broil_core::images::reference::Endpoint::registry(endpoint, true)
-        .ok_or(Failure::Integrity)?;
-    Ok(crate::k3s::origin(&endpoint))
-}
-
 fn selection(recipe: &Value) -> Result<(Operation, &'static str, Vec<Value>)> {
     let p = &recipe["projection"];
     let b = &p["binding"];
     let d = &p["declaration"];
-    let mut selectors =
+    let selectors =
         json!({"issuer":null,"service":null,"principal":null,"origin":null,"recovery":null});
     let (operation, kind, references) = match text(&recipe["action"])? {
         "supply-initial-server" => {
@@ -56,76 +49,6 @@ fn selection(recipe: &Value) -> Result<(Operation, &'static str, Vec<Value>)> {
             vec![],
         ),
         "check-admin" => (Operation::AdministrativeCheck, "admin-access", vec![]),
-        action @ ("supply-issuer-ca" | "supply-issuer-acme") => {
-            let name = text(&b["issuer"])?;
-            let issuer = &d["infrastructure"]["issuers"][name];
-            selectors["issuer"] = json!(name);
-            let references = if action == "supply-issuer-ca" {
-                require(issuer["kind"] == "private-ca", Failure::Integrity)?;
-                vec![issuer["certificate"].clone(), issuer["key"].clone()]
-            } else {
-                require(issuer["kind"] == "acme-http01", Failure::Integrity)?;
-                vec![issuer["account_key"].clone()]
-            };
-            (
-                Operation::Issuer { name: name.into() },
-                "issuer",
-                references,
-            )
-        }
-        action @ ("supply-registry-signing" | "supply-registry-principal") => {
-            let registry = &d["registry"];
-            selectors["service"] = registry["name"].clone();
-            selectors["origin"] = json!(origin(p, text(&registry["endpoint"])?)?);
-            if action == "supply-registry-signing" {
-                (
-                    Operation::RegistrySigning,
-                    "registry-auth",
-                    vec![registry["authentication"]["signing_key"].clone()],
-                )
-            } else {
-                let name = text(&b["principal"])?;
-                selectors["principal"] = json!(name);
-                (
-                    Operation::RegistryPrincipal { name: name.into() },
-                    "registry-auth",
-                    vec![registry["authentication"]["principals"][name]["password"].clone()],
-                )
-            }
-        }
-        "supply-node-registry" => {
-            let mut matches = Vec::new();
-            for node in d["node_registries"].as_array().ok_or(Failure::Integrity)? {
-                if json!(origin(p, text(&node["registry"])?)?) == b["origin"] {
-                    matches.push(node);
-                }
-            }
-            require(matches.len() == 1, Failure::Integrity)?;
-            selectors["origin"] = b["origin"].clone();
-            (
-                Operation::NodeRegistry {
-                    registry: text(&matches[0]["registry"])?.into(),
-                },
-                "node-registry",
-                vec![matches[0]["password"].clone()],
-            )
-        }
-        action @ ("supply-recovery-key" | "supply-recovery-server-token") => {
-            selectors["recovery"] = b["resource"]["id"].clone();
-            if action == "supply-recovery-key" {
-                (
-                    Operation::RecoveryKey,
-                    "recovery",
-                    vec![d["backup"]["identity"].clone()],
-                )
-            } else {
-                (
-                    Operation::RecoveryServerToken,
-                    "recovery",
-                    vec![d["credentials"]["server_token"].clone()],
-                )
-            }
-        }
         _ => return Err(Failure::Integrity),
     };
     for (name, value) in selectors.as_object().ok_or(Failure::Integrity)? {
@@ -151,10 +74,6 @@ fn selection(recipe: &Value) -> Result<(Operation, &'static str, Vec<Value>)> {
     require(
         match operation {
             Operation::AgentJoin { .. } => role == "agent",
-            Operation::NodeRegistry { .. } => matches!(role, "server" | "agent"),
-            Operation::RecoveryKey | Operation::RecoveryServerToken => {
-                matches!(role, "server" | "backup")
-            }
             _ => role == "server",
         },
         Failure::Ownership,
@@ -163,16 +82,13 @@ fn selection(recipe: &Value) -> Result<(Operation, &'static str, Vec<Value>)> {
         b["resource"]["kind"] == kind && p["references"] == json!(references),
         Failure::Integrity,
     )?;
-    require(
-        b["resource"]["uid"].is_null() != matches!(kind, "issuer" | "registry-auth"),
-        Failure::Integrity,
-    )?;
+    require(b["resource"]["uid"].is_null(), Failure::Integrity)?;
     Ok((operation, kind, references))
 }
 
 pub(super) fn validate_request(request: &Value) -> Result<()> {
     let recipe = request.get("consumer").ok_or(Failure::Integrity)?;
-    if recipe.is_null() {
+    if recipe.is_null() || super::provenance::earlier_action(&request["action"]) {
         return Ok(());
     }
     selection(recipe)?;
@@ -231,70 +147,13 @@ pub(super) fn validate_request(request: &Value) -> Result<()> {
             .count();
         require(matches == 1, Failure::Ownership)?;
         let name = text(&selected["machine"])?;
-        let mut script = request["config"]["scripts"][name].clone();
-        let fields = script.as_object_mut().ok_or(Failure::Integrity)?;
-        require(
-            fields.remove("name") == Some(p["declaration"]["lifecycle_script"].clone())
-                && fields.remove("pty") == Some(json!("never")),
-            Failure::Integrity,
-        )?;
+        let script = request["config"]["scripts"][name].clone();
+        require(script.is_object(), Failure::Integrity)?;
         scripts.insert(name.into(), script);
     }
     require(
         resources.len() == count && p["scripts"] == Value::Object(scripts),
         Failure::Integrity,
-    )
-}
-
-pub(super) fn revalidate(context: &super::rpc::Context<'_>, request: &Value) -> Result<()> {
-    validate_request(request)?;
-    let recipe = &request["consumer"];
-    if recipe.is_null() {
-        return Ok(());
-    }
-    let b = &recipe["projection"]["binding"];
-    let generation = Generation {
-        owner: text(&b["owner"])?.into(),
-        operation: text(&b["operation"])?.into(),
-        attempt: text(&b["attempt"])?.into(),
-        resource: text(&b["resource"]["id"])?.into(),
-        generation: text(&b["resource"]["generation"])?.into(),
-        resource_uid: b["resource"]["uid"].as_str().map(str::to_owned),
-        cluster: if b["cluster"].is_null() {
-            None
-        } else {
-            Some(Cluster {
-                uid: text(&b["cluster"]["uid"])?.into(),
-                ca_sha256: text(&b["cluster"]["ca_sha256"])?.into(),
-            })
-        },
-        destination_uid: b["destination"]["node_uid"].as_str().map(str::to_owned),
-        source_uid: b["source"]["node_uid"].as_str().map(str::to_owned),
-    };
-    let p = &context.policy;
-    let prepared = crate::k3s::prepare(
-        context.project,
-        Policy {
-            environment: p.environment.clone(),
-            cwd: p.cwd.clone(),
-            environment_snapshot: p.environment_snapshot.clone(),
-            credentials: p
-                .credentials
-                .try_duplicate()
-                .map_err(|_| Failure::Credential)?,
-            non_interactive: p.non_interactive,
-            deadline: context.clock.deadline(),
-            cancellation: p.cancellation.clone(),
-        },
-        text(&request["scope"]["target"])?,
-        text(&b["destination"]["machine"])?,
-        generation,
-        selection(recipe)?.0,
-    )
-    .map_err(|_| Failure::Configuration)?;
-    require(
-        prepared.projection() == &recipe["projection"] && recipe["action"] == prepared.action.tag(),
-        Failure::Ownership,
     )
 }
 

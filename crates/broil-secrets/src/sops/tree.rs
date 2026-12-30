@@ -21,7 +21,6 @@ impl Plaintext {
         if text.len() > MAX_DOCUMENT_BYTES {
             return Err(Error::SizeLimit);
         }
-
         Ok(Self(Zeroizing::new(
             std::mem::take(&mut *text).into_bytes(),
         )))
@@ -49,9 +48,7 @@ impl Plaintext {
 
 impl Drop for Plaintext {
     fn drop(&mut self) {
-
         self.0.as_mut_slice().zeroize();
-
     }
 }
 
@@ -315,7 +312,6 @@ impl Bytes {
             .try_reserve_exact(length)
             .map_err(|_| Error::Allocation)?;
         bytes.resize(length, 0);
-
         Ok(Self(bytes))
     }
     pub(super) fn copy_from(input: &[u8]) -> Result<Self, Error> {
@@ -325,7 +321,6 @@ impl Bytes {
     }
     pub(super) fn into_text(mut self) -> Result<Plaintext, Error> {
         std::str::from_utf8(&self.0).map_err(|_| Error::InvalidType)?;
-
         Plaintext::from_zeroizing(Zeroizing::new(
             String::from_utf8(std::mem::take(&mut *self.0)).expect("validated UTF-8"),
         ))
@@ -333,8 +328,6 @@ impl Bytes {
 }
 impl Drop for Bytes {
     fn drop(&mut self) {
-
         self.0.as_mut_slice().zeroize();
-
     }
 }

@@ -51,11 +51,6 @@ pub(crate) fn open_directory(path: &Path, active: &Active) -> Result<File> {
     Ok(file)
 }
 
-pub(crate) fn state_directory(root: &Path, create: bool, active: &Active) -> Result<File> {
-    let root = open_directory(root, active)?;
-    child_directory(&root, "state", create, active)
-}
-
 pub(crate) fn child_directory(
     parent: &File,
     name: &str,
@@ -193,49 +188,4 @@ pub(crate) fn publish(
 
 pub(crate) fn sync_parent(directory: &File, active: &Active) -> Result<()> {
     active.io(|| directory.sync_all())
-}
-
-pub(crate) fn publish_new(
-    directory: &File,
-    prepared: Prepared,
-    name: &str,
-    active: &Active,
-) -> Result<Option<(u64, u64)>> {
-    let Prepared { file, temporary } = prepared;
-    active.check()?;
-    let renamed = rustix::fs::renameat_with(
-        directory,
-        temporary.as_str(),
-        directory,
-        name,
-        RenameFlags::NOREPLACE,
-    );
-    active.check()?;
-    match renamed {
-        Ok(()) => Ok(Some(identity(&file, active)?)),
-        Err(rustix::io::Errno::EXIST) => Ok(None),
-        Err(_) => Err(Failure::Storage),
-    }
-}
-
-pub(crate) fn scan(
-    directory: &File,
-    mut in_domain: impl FnMut(&str) -> bool,
-    active: &Active,
-) -> Result<Vec<String>> {
-    active.check()?;
-    let mut names = Vec::new();
-    let handle = active.io(|| directory.try_clone())?;
-    for entry in rustix::fs::Dir::read_from(&handle).map_err(|_| Failure::Storage)? {
-        active.check()?;
-        let entry = entry.map_err(|_| Failure::Storage)?;
-        let Ok(name) = entry.file_name().to_str() else {
-            continue;
-        };
-        if in_domain(name) {
-            names.try_reserve(1).map_err(|_| Failure::Limit)?;
-            names.push(name.to_owned());
-        }
-    }
-    Ok(names)
 }

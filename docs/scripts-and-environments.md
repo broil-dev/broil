@@ -29,6 +29,28 @@ broil run test -- --ignored
 The first token after `run` is always the script name, except `--help`, which
 shows command help. Later tokens are passed to the script.
 
+### Short names and project executables
+
+Broil runs built-in commands only. A short name for a longer command, or a
+project executable such as a file under `broil/bin/`, is a script:
+
+```yaml
+scripts:
+  t: broil run test "$@"
+  deploy: '"$BROIL_ROOT/broil/bin/deploy" "$@"'
+```
+
+```sh
+broil run t
+broil env staging broil run deploy
+```
+
+A script gets the active environment's env vars, as every script does. Broil
+no longer reads an `aliases` key, so a config that still sets one fails to
+load with `broil: unknown config key aliases`. It no longer runs files under
+`broil/bin/` either: the name such a file gave is an unknown command, as in
+`broil: unknown command deploy`.
+
 ## Environment Values
 
 Root `env_vars` apply to local script execution. Environment `env_vars` overlay

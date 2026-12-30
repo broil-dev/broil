@@ -2,135 +2,112 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{BuiltinLeaf, BuiltinMatch, Context, HelpLeaf};
-use broil_command::{
-    help,
-    images::{
-        Cancellation,
-        commands::{self as command, Format, Invocation, Verb},
-    },
-};
-use broil_core::{
-    error::UsageError,
-    images::{valid_name, valid_platform},
-};
-use std::{collections::BTreeMap, ffi::OsString, io::Write, path::Path};
+use broil_command::{help, images::containerd};
+use broil_core::error::UsageError;
+use std::{ffi::OsString, io::Write};
 
 pub(super) struct Leaf<'a> {
-    pub verb: Verb,
     pub operands: &'a [OsString],
 }
 
-fn group(path: &str) -> Option<&'static str> {
-    match path {
-        "" => Some(""),
-        "record" => Some("record"),
-        "builder" => Some("builder"),
-        _ => None,
-    }
-}
-
 pub(super) fn resolve(tokens: &[OsString], topic: bool) -> BuiltinMatch<'_> {
-    let (mut path, mut index) = (String::new(), 0);
-    loop {
-        let leaf = Verb::named(&path);
-        let known = group(&path).or_else(|| leaf.map(Verb::name));
-        if topic && (leaf.is_some() || index == tokens.len()) {
-            return BuiltinMatch::Complete(BuiltinLeaf::Help(HelpLeaf {
-                topic: known
-                    .map(help::Topic::Image)
-                    .ok_or_else(|| format!("image {path}")),
-                operands: &tokens[index..],
-            }));
+    let help_leaf =
+        |topic, operands| BuiltinMatch::Complete(BuiltinLeaf::Help(HelpLeaf { topic, operands }));
+    let Some((first, rest)) = tokens.split_first() else {
+        return if topic {
+            help_leaf(Ok(help::Topic::Image("")), tokens)
+        } else {
+            BuiltinMatch::Partial(UsageError::ImagePartial {
+                path: "image".into(),
+                unknown: false,
+            })
+        };
+    };
+    if first == "build" {
+        if topic {
+            return help_leaf(Ok(help::Topic::Image("build")), rest);
         }
-        if let (Some(known), true) = (
-            known,
-            !topic && tokens.get(index).is_some_and(|s| s == "--help"),
-        ) {
-            return BuiltinMatch::Complete(BuiltinLeaf::Help(HelpLeaf {
-                topic: Ok(help::Topic::Image(known)),
-                operands: &tokens[index + 1..],
-            }));
+        if rest.first().is_some_and(|token| token == "--help") {
+            return help_leaf(Ok(help::Topic::Image("build")), &rest[1..]);
         }
-        if let Some(verb) = leaf {
-            return BuiltinMatch::Complete(BuiltinLeaf::Image(Leaf {
-                verb,
-                operands: &tokens[index..],
-            }));
-        }
-        let unknown = known.is_none();
-        if unknown || index == tokens.len() {
-            let path = if path.is_empty() {
-                "image".into()
-            } else {
-                format!("image {path}")
-            };
-            if topic {
-                return BuiltinMatch::Complete(BuiltinLeaf::Help(HelpLeaf {
-                    topic: Err(path),
-                    operands: &tokens[index..],
-                }));
-            }
-            return BuiltinMatch::Partial(UsageError::ImagePartial { path, unknown });
-        }
-        if !path.is_empty() {
-            path.push(' ');
-        }
-        path.push_str(&tokens[index].to_string_lossy());
-        index += 1;
+        return BuiltinMatch::Complete(BuiltinLeaf::Image(Leaf { operands: rest }));
+    }
+    if !topic && first == "--help" {
+        return help_leaf(Ok(help::Topic::Image("")), rest);
+    }
+    let path = format!("image {}", first.to_string_lossy());
+    if topic {
+        help_leaf(Err(path), rest)
+    } else {
+        BuiltinMatch::Partial(UsageError::ImagePartial {
+            path,
+            unknown: true,
+        })
     }
 }
 
-fn allowed(verb: Verb, flag: &str) -> bool {
-    use Verb::*;
-    match flag {
-        "--format" => true,
-        "--target" | "--registry" => matches!(verb, Graph | Build | Publish),
-        "--platform" | "--build-platform" => matches!(verb, Graph | Build),
-        "--staging" => verb == Graph,
-        "--builder" | "--refresh" | "--optional-cache-reads" | "--docker-daemon" => verb == Build,
-        "--operation" => matches!(verb, Publish | Status),
-        "--artifact" => matches!(verb, Publish | Settle),
-        "--ambiguity" => verb == Settle,
-        "--archive" | "--arm64-emulation" => matches!(verb, BuilderSetup | BuilderReconcile),
-        "--purge" => verb == BuilderRemove,
-        "--non-interactive" => matches!(verb, Build | Publish) || verb.builder(),
-        _ => false,
-    }
+fn valid_tag(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    (1..=128).contains(&bytes.len())
+        && bytes.first().is_some_and(word)
+        && bytes[1..]
+            .iter()
+            .all(|b| word(b) || matches!(b, b'.' | b'-'))
 }
 
-fn boolean(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--refresh"
-            | "--optional-cache-reads"
-            | "--non-interactive"
-            | "--arm64-emulation"
-            | "--purge"
-    )
-}
-
-fn valid(flag: &str, value: &str) -> bool {
-    match flag {
-        "--target" | "--builder" | "--registry" | "<builder>" => valid_name(value),
-        "--platform" | "--build-platform" => valid_platform(value),
-        "--operation" | "<operation-id>" => command::valid_operation_id(value),
-        "--artifact" | "<artifact-id>" => command::valid_artifact_id(value),
-        "--archive" | "--docker-daemon" => command::valid_operand_path(Path::new(value)),
-        "--format" => matches!(value, "table" | "json"),
-        "--staging" => matches!(value, "metadata" | "content"),
-        "--ambiguity" => {
-            !value.is_empty()
-                && value.len() <= 9
-                && value.bytes().all(|b| b.is_ascii_digit())
-                && (value == "0" || !value.starts_with('0'))
+fn valid_push_host(value: &str) -> bool {
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let Some((address, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if address.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
         }
-        _ => boolean(flag),
+        let port = match after {
+            "" => None,
+            _ => match after.strip_prefix(':') {
+                Some(port) => Some(port),
+                None => return false,
+            },
+        };
+        (None, port)
+    } else {
+        match value.split_once(':') {
+            Some((host, port)) => (Some(host), Some(port)),
+            None => (Some(value), None),
+        }
+    };
+    if let Some(host) = host {
+        let labels_valid = host.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+        if !labels_valid || !(host.contains('.') || port.is_some() || host == "localhost") {
+            return false;
+        }
     }
+    port.is_none_or(|port| {
+        (1..=5).contains(&port.len())
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p))
+    })
 }
 
-fn parse(verb: Verb, tokens: &[OsString]) -> Result<Invocation, UsageError> {
-    let mut flags: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    let mut operands = Vec::new();
+struct Build {
+    operands: Vec<String>,
+    tag: Option<String>,
+    push: Option<String>,
+}
+
+fn parse(tokens: &[OsString]) -> Result<Build, UsageError> {
+    let mut build = Build {
+        operands: Vec::new(),
+        tag: None,
+        push: None,
+    };
     let (mut index, mut ended) = (0, false);
     while let Some(token) = tokens.get(index) {
         index += 1;
@@ -138,131 +115,48 @@ fn parse(verb: Verb, tokens: &[OsString]) -> Result<Invocation, UsageError> {
             ended = true;
             continue;
         }
-        if !ended && token.as_encoded_bytes().starts_with(b"-") {
-            let flag = token.to_str().unwrap_or("");
-            if !allowed(verb, flag) {
+        if ended || !token.as_encoded_bytes().starts_with(b"-") {
+            build.operands.push(token.to_string_lossy().into_owned());
+            continue;
+        }
+        let (slot, valid): (&mut Option<String>, fn(&str) -> bool) = match token.to_str() {
+            Some("--tag") => (&mut build.tag, valid_tag),
+            Some("--push") => (&mut build.push, valid_push_host),
+            _ => {
                 return Err(UsageError::ImageUnknownOption {
-                    path: verb.name().into(),
+                    path: "build".into(),
                     token: token.to_string_lossy().into_owned(),
                 });
             }
-            let repeatable = matches!(verb, Verb::Graph | Verb::Build)
-                && matches!(flag, "--target" | "--platform" | "--registry");
-            if flags.contains_key(flag) && !repeatable {
-                return Err(UsageError::ImageRepeatedOption {
-                    option: flag.into(),
+        };
+        let option = token.to_string_lossy().into_owned();
+        if slot.is_some() {
+            return Err(UsageError::ImageRepeatedOption { option });
+        }
+        let Some(value) = tokens
+            .get(index)
+            .filter(|value| !value.as_encoded_bytes().starts_with(b"--"))
+        else {
+            return Err(UsageError::ImageMissingValue { option });
+        };
+        index += 1;
+        match value.to_str().filter(|value| valid(value)) {
+            Some(value) => *slot = Some(value.to_owned()),
+            None => {
+                return Err(UsageError::ImageInvalidValue {
+                    option,
+                    value: value.to_string_lossy().into_owned(),
                 });
             }
-            let value = if boolean(flag) {
-                String::new()
-            } else {
-                let token = tokens
-                    .get(index)
-                    .filter(|s| !s.as_encoded_bytes().starts_with(b"--"))
-                    .ok_or_else(|| UsageError::ImageMissingValue {
-                        option: flag.into(),
-                    })?;
-                index += 1;
-                let value = token.to_str().filter(|s| valid(flag, s)).ok_or_else(|| {
-                    UsageError::ImageInvalidValue {
-                        option: flag.into(),
-                        value: token.to_string_lossy().into_owned(),
-                    }
-                })?;
-                value.to_owned()
-            };
-            let values = flags.entry(flag).or_default();
-            if values.contains(&value) {
-                return Err(UsageError::ImageRepeatedOption {
-                    option: flag.into(),
-                });
-            }
-            values.push(value);
-        } else {
-            operands.push(token);
         }
     }
-    let operand_kind = match verb {
-        Verb::RecordShow => Some("<artifact-id>"),
-        Verb::Resume | Verb::Settle => Some("<operation-id>"),
-        v if v.builder() => Some("<builder>"),
-        _ => None,
-    };
-    let missing = |operand: &str| UsageError::ImageMissingOperand {
-        path: verb.name().into(),
-        operand: operand.into(),
-    };
-    let operand = if let Some(kind) = operand_kind {
-        let token = operands.first().ok_or_else(|| missing(kind))?;
-        Some(
-            token
-                .to_str()
-                .filter(|s| valid(kind, s))
-                .ok_or_else(|| UsageError::ImageInvalidValue {
-                    option: kind.into(),
-                    value: token.to_string_lossy().into_owned(),
-                })?
-                .to_owned(),
-        )
-    } else {
-        None
-    };
-    if let Some(extra) = operands.get(usize::from(operand_kind.is_some())) {
-        return Err(UsageError::ImageUnexpectedOperand {
-            path: verb.name().into(),
-            token: extra.to_string_lossy().into_owned(),
+    if build.operands.is_empty() {
+        return Err(UsageError::ImageMissingOperand {
+            path: "build".into(),
+            operand: "<image-or-group>".into(),
         });
     }
-    let required: &[&str] = match verb {
-        Verb::Graph => &["--target"],
-        Verb::Build => &["--target", "--builder"],
-        Verb::Publish => &["--target", "--operation"],
-        Verb::Settle => &["--ambiguity", "--artifact"],
-        Verb::BuilderSetup | Verb::BuilderReconcile => &["--archive"],
-        _ => &[],
-    };
-    for flag in required {
-        if !flags.contains_key(flag) {
-            return Err(missing(flag));
-        }
-    }
-    let one = |flag: &str| flags.get(flag).map(|v| v[0].clone());
-    Ok(Invocation {
-        verb,
-        format: if one("--format").as_deref() == Some("json") {
-            Format::Json
-        } else {
-            Format::Table
-        },
-        targets: flags.get("--target").cloned().unwrap_or_default(),
-        platforms: flags.get("--platform").cloned(),
-        registries: flags.get("--registry").cloned(),
-        builder: if verb.builder() {
-            operand.clone()
-        } else {
-            one("--builder")
-        },
-        operation: if matches!(verb, Verb::Resume | Verb::Settle) {
-            operand.clone()
-        } else {
-            one("--operation")
-        },
-        artifact: if verb == Verb::RecordShow {
-            operand
-        } else {
-            one("--artifact")
-        },
-        build_platform: one("--build-platform"),
-        content_staging: one("--staging").as_deref() == Some("content"),
-        archive: one("--archive").map(Into::into),
-        docker_daemon: one("--docker-daemon").map(Into::into),
-        ambiguity: one("--ambiguity").map(|v| v.parse().expect("validated sequence")),
-        refresh: flags.contains_key("--refresh"),
-        optional_cache_reads: flags.contains_key("--optional-cache-reads"),
-        non_interactive: flags.contains_key("--non-interactive"),
-        arm64_emulation: flags.contains_key("--arm64-emulation"),
-        purge: flags.contains_key("--purge"),
-    })
+    Ok(build)
 }
 
 pub(super) fn dispatch(
@@ -271,38 +165,50 @@ pub(super) fn dispatch(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    let invocation = match parse(leaf.verb, leaf.operands) {
-        Ok(invocation) => invocation,
-        Err(error) => return super::usage(stderr, &error),
+    match parse(leaf.operands) {
+        Ok(build) => containerd_build(
+            &build.operands,
+            build.tag.as_deref().unwrap_or("latest"),
+            build.push.as_deref(),
+            context,
+            stdout,
+            stderr,
+        ),
+        Err(error) => super::usage(stderr, &error),
+    }
+}
+
+fn containerd_build(
+    operands: &[String],
+    tag: &str,
+    push: Option<&str>,
+    context: &Context<'_>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    drop(context.credentials.take());
+    let declared = &context.project.config.local_images;
+    let images = containerd::LocalImages {
+        root_context: declared.root_context.clone(),
+        images: declared
+            .images
+            .iter()
+            .map(|image| containerd::LocalImage {
+                name: image.name.clone(),
+                groups: image.groups.clone(),
+                context: image.context.clone().into(),
+            })
+            .collect(),
     };
-    let inputs = command::Inputs {
-        cwd: context.cwd,
-        environment: if leaf.verb.dispatching() {
-            super::ambient_broil_env(context.env_snapshot)
-        } else {
-            None
-        },
-        env_snapshot: context.env_snapshot,
-        credentials: context.credentials.take(),
+    let request = containerd::command::BuildRequest {
+        root: &context.project.broil_root,
+        images: &images,
+        operands,
+        tag,
+        push,
     };
-    match command::run(context.project, invocation, inputs, Cancellation::default()) {
-        Ok(output) => {
-            if stdout
-                .write_all(&output.payload)
-                .and_then(|()| stdout.flush())
-                .is_err()
-            {
-                super::report(stderr, &command::Error::output_write(), 1);
-                return 1;
-            }
-            if let Some(diagnostic) = output.diagnostic {
-                super::report(stderr, &diagnostic, 1);
-            }
-            output.status
-        }
-        Err(error) => {
-            super::report(stderr, &error, 1);
-            1
-        }
+    match containerd::command::build(&request, stdout, stderr) {
+        Ok(()) => 0,
+        Err(error) => super::report(stderr, &error, 1),
     }
 }

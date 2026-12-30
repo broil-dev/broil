@@ -24,7 +24,6 @@ use zeroize::Zeroizing;
 
 use crate::alias::{env_jump_alias, root_jump_alias, target_alias};
 use crate::auth::{self, AuthContext};
-use crate::check::RemoteSignal;
 use crate::jobs::{RequestedJobs, resolve_jobs};
 use crate::known_hosts::{AliasState, KnownHostsStore, StoreError};
 use crate::scheduler::{self, CancellationToken};
@@ -202,6 +201,11 @@ impl TargetStatus {
             Self::Failed => "failed",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSignal {
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -660,32 +664,6 @@ async fn run_async<B: ExecBackend>(
     })
 }
 
-pub async fn run_argv(
-    root: &Path,
-    inventory: &EffectiveInventory,
-    machine: &EffectiveMachine,
-    argv: Vec<Vec<u8>>,
-    backend: RusshExecBackend,
-    timeout_seconds: u64,
-    cancel: CancellationToken,
-) -> Result<ExecTargetResult, ExecRunError> {
-    let target = plan_targets(root, inventory, &[machine])?
-        .pop()
-        .ok_or_else(|| ExecRunError::new(FailureClass::Configuration, "no target"))?;
-    let options = TargetExecOptions {
-        command: Arc::new(ExecCommand::Argv(argv)),
-        stdin: StaticStdin::empty(),
-        forward_stdin: false,
-        live_streams: None,
-        pty: false,
-        local_terminal: LocalTerminal::default(),
-        privilege: None,
-        dispatch_timeout_seconds: Some(timeout_seconds),
-        cancel,
-    };
-    Ok(backend.exec_target(target, options).await)
-}
-
 pub fn run_script<B: ExecBackend>(
     root: &Path,
     inventory: &EffectiveInventory,
@@ -1076,9 +1054,11 @@ fn plan_targets(
                     })?;
                 let alias = match jump.scope {
                     JumpScope::Root => root_jump_alias(root, &jump.name),
-                    JumpScope::Environment => {
-                        env_jump_alias(root, &inventory.environment, &jump.name)
-                    }
+                    JumpScope::Environment => env_jump_alias(
+                        root,
+                        inventory.jump_trust_environment(&jump.name),
+                        &jump.name,
+                    ),
                 };
                 ExecRoute::ViaJump(ExecJump {
                     name: jump.name.clone(),
@@ -1092,7 +1072,11 @@ fn plan_targets(
                 name: machine.name.clone(),
                 address: machine.address.clone(),
                 port: machine.port,
-                target_alias: target_alias(root, &inventory.environment, &machine.name),
+                target_alias: target_alias(
+                    root,
+                    inventory.machine_trust_environment(&machine.name),
+                    &machine.name,
+                ),
                 canonical_profile: machine.canonical_profile.clone(),
                 canonical_user: machine.canonical_user.clone(),
                 privilege_profile: machine.privilege_profile.clone(),

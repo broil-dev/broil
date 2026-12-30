@@ -8,6 +8,7 @@ mod extends;
 mod fragments;
 pub mod images;
 pub mod k3s;
+mod origins;
 mod raw;
 mod remote;
 mod validate;
@@ -65,7 +66,7 @@ pub fn load(mode: &LoadMode) -> Result<LoadedProject, ConfigError> {
     };
     fragments::merge_fragments(&mut root, &selection.broil_root)?;
     let resolved = extends::resolve_root(&root)?;
-    let config = validate::validate(&resolved)?;
+    let config = validate::validate(&resolved, &root)?;
     Ok(LoadedProject {
         broil_root: selection.broil_root,
         config,

@@ -123,7 +123,11 @@ pub fn plan_machines(
             name: machine.name.clone(),
             address: machine.address.clone(),
             port: machine.port,
-            alias: target_alias(root, &inventory.environment, &machine.name),
+            alias: target_alias(
+                root,
+                inventory.machine_trust_environment(&machine.name),
+                &machine.name,
+            ),
             timeout: Duration::from_secs(machine.timeouts.connect.seconds),
             selected_machines: vec![machine.name.clone()],
             via_jump: machine.route != "direct",
@@ -171,7 +175,11 @@ fn jump_entity(
 ) -> TrustEntity {
     let alias = match jump.scope {
         JumpScope::Root => root_jump_alias(root, &jump.name),
-        JumpScope::Environment => env_jump_alias(root, &inventory.environment, &jump.name),
+        JumpScope::Environment => env_jump_alias(
+            root,
+            inventory.jump_trust_environment(&jump.name),
+            &jump.name,
+        ),
     };
     TrustEntity {
         kind: EntityKind::Jump,
@@ -189,7 +197,11 @@ fn jump_entity(
 fn jump_alias(root: &Path, inventory: &EffectiveInventory, jump: &crate::EffectiveJump) -> String {
     match jump.scope {
         JumpScope::Root => root_jump_alias(root, &jump.name),
-        JumpScope::Environment => env_jump_alias(root, &inventory.environment, &jump.name),
+        JumpScope::Environment => env_jump_alias(
+            root,
+            inventory.jump_trust_environment(&jump.name),
+            &jump.name,
+        ),
     }
 }
 

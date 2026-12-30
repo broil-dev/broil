@@ -9,10 +9,7 @@ use std::{
 use crate::raw::RawValue;
 use broil_core::{
     error::{ConfigError, SchemaError},
-    images::{
-        reference::{Endpoint, ImageReference},
-        valid_name,
-    },
+    images::{reference::Endpoint, valid_name},
     k3s::Ipv4Cidr,
     remote::DurationValue,
 };
@@ -257,34 +254,4 @@ pub(super) fn endpoint(v: &RawValue, path: &str) -> Result<Endpoint, ConfigError
     Endpoint::registry(&nonempty(v, path)?, false)
         .filter(|e| e.authority.port.is_some() && !e.authority.host.contains(':'))
         .ok_or_else(|| invalid(path, "an HTTPS DNS/IPv4 endpoint with explicit port"))
-}
-
-pub(super) fn bounded_path(s: &str, remote: bool) -> bool {
-    if s.is_empty() || s.len() > 4096 || s.contains('\0') {
-        return false;
-    }
-    if remote {
-        let Some(tail) = s.strip_prefix('/') else {
-            return false;
-        };
-        return tail
-            .split('/')
-            .all(|p| !matches!(p, "" | "." | "..") && p.len() <= 255);
-    }
-    s.split('/').all(|p| p.len() <= 255)
-}
-
-pub(super) fn path_value(v: &RawValue, path: &str, remote: bool) -> Result<String, ConfigError> {
-    checked(
-        v,
-        path,
-        |s| bounded_path(s, remote),
-        "a bounded path of the declared kind",
-    )
-}
-
-pub(super) fn repositories(v: &RawValue, path: &str) -> Result<Vec<String>, ConfigError> {
-    strings(v, path, false, |s| {
-        ImageReference::parse(s).is_some_and(|r| r.is_normalized_repository())
-    })
 }

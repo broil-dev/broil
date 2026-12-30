@@ -13,10 +13,10 @@ const POLICY_BYTES: &[u8] =
     include_bytes!("../../../../../tools/k3s/airgap-descriptor-policy.lock.json");
 pub(crate) const POLICY_INPUT: &str = "airgap-descriptor-policy.lock.json";
 pub(crate) const PLATFORM: &str = "linux/amd64";
-pub(crate) const SYNCTHING: &str = "syncthing";
 
 pub(crate) const ASSET_LIMIT: usize = 32;
 pub(crate) const ENCODED_ASSET_LIMIT: u64 = 268_435_456;
+pub(crate) const PROVISION_ASSET_LIMIT: u64 = 536_870_912;
 pub(crate) const ENCODED_SUM_LIMIT: u64 = 2_147_483_648;
 pub(crate) const EXPANDED_SUM_LIMIT: u64 = 4_294_967_296;
 pub(crate) const OUTER_ENTRY_LIMIT: u64 = 65_536;
@@ -27,7 +27,7 @@ const EDGE_LIMIT: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum When {
     Always,
-    Registry,
+    Provision,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +48,7 @@ pub(crate) struct Asset {
     pub format: Format,
     pub expanded_bytes: u64,
     pub members: u64,
+    #[allow(dead_code)]
     pub content_sha256: String,
 }
 
@@ -72,6 +73,7 @@ pub(crate) struct Edge {
     pub reason: Option<Reason>,
 }
 
+#[allow(dead_code)]
 pub(crate) struct Policy {
     pub asset: String,
     pub roots: Vec<Value>,
@@ -81,6 +83,7 @@ pub(crate) struct Policy {
 
 pub(crate) struct Embedded {
     pub index: Index,
+    #[allow(dead_code)]
     pub policy: Policy,
 }
 
@@ -226,7 +229,7 @@ fn index(bytes: &'static [u8]) -> Result<Index> {
         require(filename(name), Failure::Integrity)?;
         let when = match fields["when"].as_str() {
             Some("always") => When::Always,
-            Some("registry") => When::Registry,
+            Some("provision") => When::Provision,
             _ => return Err(Failure::Integrity),
         };
         let format = match fields["format"].as_str() {
@@ -236,7 +239,14 @@ fn index(bytes: &'static [u8]) -> Result<Index> {
             _ => return Err(Failure::Integrity),
         };
         let size = fields["size"].as_u64().ok_or(Failure::Integrity)?;
-        require((1..=ENCODED_ASSET_LIMIT).contains(&size), Failure::Bound)?;
+        let provision = when == When::Provision;
+        let limit = if provision {
+            PROVISION_ASSET_LIMIT
+        } else {
+            ENCODED_ASSET_LIMIT
+        };
+        require((1..=limit).contains(&size), Failure::Bound)?;
+        require(!provision || format == Format::Raw, Failure::Integrity)?;
         let origin_text = text(&fields["origin"], 1024)?;
         require(origin(origin_text), Failure::Integrity)?;
         let expanded_bytes = fields["expanded_bytes"]
@@ -261,8 +271,10 @@ fn index(bytes: &'static [u8]) -> Result<Index> {
                 .all(|a: &Asset| a.id != id && a.filename != name),
             Failure::Integrity,
         )?;
-        encoded = encoded.checked_add(size).ok_or(Failure::Bound)?;
-        expanded = expanded.checked_add(expanded_bytes).ok_or(Failure::Bound)?;
+        if !provision {
+            encoded = encoded.checked_add(size).ok_or(Failure::Bound)?;
+            expanded = expanded.checked_add(expanded_bytes).ok_or(Failure::Bound)?;
+        }
         assets.push(Asset {
             id,
             filename: name.to_string(),
@@ -450,10 +462,10 @@ fn policy(bytes: &'static [u8], index: &Index) -> Result<Policy> {
 }
 
 impl Index {
-    pub(crate) fn selected(&self, registry: bool) -> Vec<&Asset> {
+    pub(crate) fn selected(&self) -> Vec<&Asset> {
         self.assets
             .iter()
-            .filter(|a| a.when == When::Always || registry)
+            .filter(|a| a.when == When::Always)
             .collect()
     }
 

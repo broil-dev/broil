@@ -5,7 +5,6 @@
 
 pub mod alias;
 pub mod auth;
-pub mod check;
 pub mod exec;
 mod jobs;
 pub mod known_hosts;
@@ -51,7 +50,6 @@ pub enum FailureClass {
     CapabilityUnsupported,
     StatisticsCollection,
     Protocol,
-    ReadinessNegative,
     SecurityGate,
     Rollback,
     RebootTimeout,
@@ -81,7 +79,6 @@ impl FailureClass {
             Self::CapabilityUnsupported => "capability unsupported",
             Self::StatisticsCollection => "statistics collection",
             Self::Protocol => "protocol",
-            Self::ReadinessNegative => "readiness negative",
             Self::SecurityGate => "security gate",
             Self::Rollback => "rollback",
             Self::RebootTimeout => "reboot timeout",
@@ -116,6 +113,23 @@ pub struct EffectiveInventory {
     pub scripts: BTreeMap<String, EffectiveRemoteScript>,
     pub jumps: Vec<EffectiveJump>,
     pub machines: Vec<EffectiveMachine>,
+    pub trust: TrustOrigins,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrustOrigins {
+    pub machines: BTreeMap<String, String>,
+    pub jumps: BTreeMap<String, String>,
+}
+
+impl EffectiveInventory {
+    pub fn machine_trust_environment(&self, name: &str) -> &str {
+        self.trust.machines.get(name).unwrap_or(&self.environment)
+    }
+
+    pub fn jump_trust_environment(&self, name: &str) -> &str {
+        self.trust.jumps.get(name).unwrap_or(&self.environment)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,7 +378,7 @@ pub fn resolve(
     };
     let mut env_vars = project.config.env_vars.clone();
     env_vars.extend(environment.env_vars.clone());
-    let machines = order
+    let machines: Vec<EffectiveMachine> = order
         .iter()
         .map(|machine_name| {
             effective_machine(
@@ -425,6 +439,24 @@ pub fn resolve(
         .provision
         .clone()
         .unwrap_or(Parallelism::Limit(1));
+    let origins = &project.config.origins;
+    let trust = TrustOrigins {
+        machines: machines
+            .iter()
+            .filter_map(|m| {
+                let origin = origins.machine(name, &m.name);
+                (origin != name).then(|| (m.name.clone(), origin.to_string()))
+            })
+            .collect(),
+        jumps: jumps
+            .iter()
+            .filter(|j| j.scope == JumpScope::Environment)
+            .filter_map(|j| {
+                let origin = origins.jump(name, &j.name);
+                (origin != name).then(|| (j.name.clone(), origin.to_string()))
+            })
+            .collect(),
+    };
     Ok(EffectiveInventory {
         environment: name.to_string(),
         known_hosts: defaults.known_hosts,
@@ -455,6 +487,7 @@ pub fn resolve(
             .collect(),
         jumps,
         machines,
+        trust,
     })
 }
 

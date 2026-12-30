@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Broil contributors
+# SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
 phase=${1:-}

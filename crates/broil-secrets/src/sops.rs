@@ -233,22 +233,6 @@ pub(crate) fn inspect(input: &Plaintext) -> Result<(Value, Selector), Error> {
     Ok((tree, metadata.selector))
 }
 
-pub(crate) fn plaintext_metadata(input: &Plaintext) -> Result<(Vec<String>, String), Error> {
-    let mut tree = yaml::parse(input, true)?;
-    let metadata = Metadata::parse(tree.take("sops")?)?;
-    let mut keys: Vec<String> = tree
-        .entries()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| match entry {
-            Entry::Pair(key, _) if key != "_broil" => Some(key.clone()),
-            _ => None,
-        })
-        .collect();
-    keys.sort();
-    Ok((keys, metadata.timestamp_aad))
-}
-
 pub(crate) fn render(data: &Value) -> Result<Plaintext, Error> {
     yaml::render(data)
 }

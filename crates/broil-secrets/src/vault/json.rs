@@ -32,7 +32,6 @@ impl std::fmt::Debug for Text {
 impl Drop for Text {
     fn drop(&mut self) {
         self.0.zeroize();
-
     }
 }
 fn invalid() -> Error {

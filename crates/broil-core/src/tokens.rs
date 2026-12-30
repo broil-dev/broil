@@ -1,16 +1,14 @@
 // Copyright 2026 Broil contributors
 // SPDX-License-Identifier: Apache-2.0
-//! Alias-command tokenization.
+//! Command-string tokenization.
 //!
 //! A hand-rolled POSIX-style lexical tokenizer that honors quotes and
-//! backslash escaping and performs zero shell expansion. It is used by
-//! config validation at load time and reused for alias expansion at
-//! invocation time.
+//! backslash escaping and performs zero shell expansion. `secrets edit`
+//! uses it to split `$EDITOR`.
 
 use std::fmt;
 
-/// A tokenization failure. Config validation maps this to a config
-/// validation error (exit `1`).
+/// A tokenization failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenizeError {
     /// A single quote is never closed.
@@ -34,7 +32,7 @@ impl fmt::Display for TokenizeError {
 
 impl std::error::Error for TokenizeError {}
 
-/// Tokenize an alias command string.
+/// Tokenize a command string.
 ///
 /// * Separators outside quotes are space, tab, and newline only; carriage
 ///   return is an ordinary character.
@@ -52,8 +50,8 @@ impl std::error::Error for TokenizeError {}
 /// * An unquoted backslash makes the next character literal.
 /// * No expansion of any kind is performed.
 ///
-/// Whitespace-only input yields an empty token list; rejecting empty token
-/// lists is schema validation's job.
+/// Whitespace-only input yields an empty token list; rejecting it is the
+/// caller's job.
 pub fn tokenize_alias_command(input: &str) -> Result<Vec<String>, TokenizeError> {
     let mut tokens = Vec::new();
     let mut current = String::new();

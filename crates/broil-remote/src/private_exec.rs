@@ -7,40 +7,13 @@ use russh::client::private::{
 };
 use zeroize::Zeroize;
 
-#[path = "k3s_upload.rs"]
-mod k3s_upload;
-#[path = "public_upload.rs"]
-mod public_upload;
-pub use k3s_upload::{K3S_INCOMING, K3sUploadBinding};
-pub use public_upload::{UploadBinding, UploadOutcome};
-
-#[path = "private_staging.rs"]
-mod private_staging;
-pub use private_staging::{ActionClock, CredentialClock, StagedConnection, StagingPlan};
+#[path = "private_clock.rs"]
+mod private_clock;
+pub use private_clock::{ActionClock, CredentialClock};
+#[path = "private_session.rs"]
+pub mod session;
 
 const OUTPUT_LIMIT: usize = 65_536;
-const K3S_BODY_LIMIT: usize = 262_144;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Preparation {
-    Generic,
-    K3s,
-}
-
-#[derive(Clone, Copy)]
-enum Capture {
-    Ordinary,
-    K3sState,
-}
-
-impl Capture {
-    fn stdout_limit(self) -> usize {
-        match self {
-            Self::Ordinary => OUTPUT_LIMIT,
-            Self::K3sState => 1_048_576,
-        }
-    }
-}
 
 pub struct Output {
     data: Zeroizing<Vec<u8>>,
@@ -111,7 +84,6 @@ pub struct Plan {
     command: RemoteScriptCommand,
     privilege: Option<String>,
     timeout: Duration,
-    preparation: Preparation,
 }
 
 pub fn prepare(
@@ -121,49 +93,24 @@ pub fn prepare(
     script: &str,
     privilege: Option<&str>,
 ) -> Result<Plan, FailureClass> {
-    prepare_profile(
-        root,
-        inventory,
-        machine,
-        script,
-        privilege,
-        Preparation::Generic,
-    )
+    let script = inventory
+        .scripts
+        .get(script)
+        .ok_or(FailureClass::Configuration)?;
+    prepare_script(root, inventory, machine, script, privilege)
 }
 
-pub fn prepare_k3s(
+fn prepare_script(
     root: &Path,
     inventory: &EffectiveInventory,
     machine: &str,
-    script: &str,
+    script: &crate::EffectiveRemoteScript,
     privilege: Option<&str>,
-) -> Result<Plan, FailureClass> {
-    prepare_profile(
-        root,
-        inventory,
-        machine,
-        script,
-        privilege,
-        Preparation::K3s,
-    )
-}
-
-fn prepare_profile(
-    root: &Path,
-    inventory: &EffectiveInventory,
-    machine: &str,
-    script: &str,
-    privilege: Option<&str>,
-    preparation: Preparation,
 ) -> Result<Plan, FailureClass> {
     let target = inventory
         .machines
         .iter()
         .find(|m| m.name == machine)
-        .ok_or(FailureClass::Configuration)?;
-    let script = inventory
-        .scripts
-        .get(script)
         .ok_or(FailureClass::Configuration)?;
     if script.pty == ScriptPtyMode::Always
         || script
@@ -184,11 +131,7 @@ fn prepare_profile(
         &[],
     )
     .map_err(|e| e.class)?;
-    let body_limit = match preparation {
-        Preparation::Generic => OUTPUT_LIMIT,
-        Preparation::K3s => K3S_BODY_LIMIT,
-    };
-    if command.body.len() > body_limit {
+    if command.body.len() > OUTPUT_LIMIT {
         return Err(FailureClass::Configuration);
     }
     let seconds = script
@@ -200,7 +143,6 @@ fn prepare_profile(
         command,
         privilege: privilege.map(str::to_string),
         timeout: Duration::from_secs(seconds),
-        preparation,
     })
 }
 
@@ -223,13 +165,6 @@ pub struct Connection {
 impl Plan {
     pub fn script(&self) -> &RemoteScriptCommand {
         &self.command
-    }
-    pub fn with_k3s_body(mut self, body: &[u8]) -> Result<Plan, FailureClass> {
-        if self.preparation != Preparation::K3s || body.len() > K3S_BODY_LIMIT {
-            return Err(FailureClass::Configuration);
-        }
-        self.command.body = body.to_vec();
-        Ok(self)
     }
     pub async fn connect(
         self,
@@ -282,30 +217,11 @@ impl Plan {
     }
 }
 
-pub type ReadySignal = tokio::sync::watch::Sender<Option<Zeroizing<Vec<u8>>>>;
-
 struct Frames<'a> {
     sudo: Option<&'a str>,
     cwd: Option<&'a CwdFrameExpectation>,
     anchor: usize,
     cwd_failed: bool,
-    ready: Option<&'a ReadySignal>,
-}
-
-fn ready_frame(bytes: &[u8]) -> Option<&[u8]> {
-    fn field(rest: &mut &[u8]) -> Option<()> {
-        let size = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
-        let end = size.checked_add(4)?;
-        rest.get(4..end)?;
-        *rest = rest.get(end..)?;
-        Some(())
-    }
-    let mut rest = bytes.strip_prefix(b"BK3SBOOT1\n")?;
-    field(&mut rest)?;
-    let start = bytes.len() - rest.len();
-    field(&mut rest)?;
-    let end = bytes.len() - rest.len();
-    Some(&bytes[start + 4..end])
 }
 
 impl Frames<'_> {
@@ -373,13 +289,6 @@ async fn receive(
     match message {
         Some(PrivateMessage::Data(data)) => {
             output.stdout.append(data.as_ref())?;
-            if let Some(signal) = frames.ready {
-                if signal.borrow().is_none() {
-                    if let Some(frame) = ready_frame(output.stdout.bytes()) {
-                        let _ = signal.send(Some(Zeroizing::new(frame.to_vec())));
-                    }
-                }
-            }
         }
         Some(PrivateMessage::Stderr(data)) => output.stderr.append(data.as_ref())?,
         Some(PrivateMessage::ExitStatus(status)) => {
@@ -476,54 +385,17 @@ async fn command(
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
 ) -> Result<Outcome, FailureClass> {
-    command_with_capture(
-        session,
-        command,
-        password,
-        frames,
-        payload,
-        deadline,
-        cancel,
-        Capture::Ordinary,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn command_with_capture(
-    session: &mut client::Handle<StrictHandler>,
-    command: &str,
-    password: Option<Zeroizing<Vec<u8>>>,
-    frames: Frames<'_>,
-    payload: Payload,
-    deadline: tokio::time::Instant,
-    cancel: &CancellationToken,
-    capture: Capture,
-    clock: Option<&ActionClock>,
-) -> Result<Outcome, FailureClass> {
     let mut outcome = Outcome {
         observation: Observation::default(),
-        stdout: Output::bounded(capture.stdout_limit())?,
+        stdout: Output::new()?,
         stderr: Output::new()?,
         cleanup_deadline: None,
     };
-    let stopped = async {
-        match clock {
-            Some(clock) => clock.stopped().await,
-            None => std::future::pending::<()>().await,
-        }
-    };
-    tokio::pin!(stopped);
     let channel = tokio::select! {
         biased;
-        _ = &mut stopped => return Err(FailureClass::IndeterminateAfterDispatch),
         _ = cancel.cancelled() => return Err(FailureClass::Cancellation),
         result = tokio::time::timeout_at(deadline, async {
-            match capture {
-                Capture::Ordinary => session.channel_open_private_session().await,
-                Capture::K3sState => session.channel_open_private_state_session().await,
-            }
+            session.channel_open_private_session().await
         }) => result.map_err(|_| FailureClass::Protocol)?.map_err(|_| FailureClass::Protocol)?,
     };
     let (mut read, write) = channel.split();
@@ -554,17 +426,10 @@ async fn command_with_capture(
         )
         .await
     };
-    let result = tokio::select! {
-        biased;
-        _ = &mut stopped => Err(FailureClass::IndeterminateAfterDispatch),
-        result = action => result,
-    };
+    let result = action.await;
     if let Err(failure) = result {
         outcome.observation.failure = Some(failure);
-        let until = clock.map_or_else(
-            || tokio::time::Instant::now() + CANCEL_CLEANUP_TIMEOUT,
-            |clock| clock.terminal(None),
-        );
+        let until = tokio::time::Instant::now() + CANCEL_CLEANUP_TIMEOUT;
         outcome.cleanup_deadline = Some(until);
         let _ = tokio::time::timeout_at(until, async {
             let _ = write.signal(russh::Sig::TERM).await;
@@ -588,7 +453,6 @@ fn empty_frames() -> Frames<'static> {
         cwd: None,
         anchor: 0,
         cwd_failed: false,
-        ready: None,
     }
 }
 
@@ -618,9 +482,6 @@ impl Connection {
         header: Vec<u8>,
         scalar: StaticStdin,
     ) -> Result<Outcome, FailureClass> {
-        if self.plan.preparation != Preparation::Generic {
-            return Err(FailureClass::Configuration);
-        }
         if header.len() > OUTPUT_LIMIT || self.cancel.is_cancelled() {
             return Err(if self.cancel.is_cancelled() {
                 FailureClass::Cancellation
@@ -862,7 +723,6 @@ impl Connection {
                 cwd: cwd_frame.as_ref(),
                 anchor: 0,
                 cwd_failed: false,
-                ready: None,
             },
             payload,
             deadline,

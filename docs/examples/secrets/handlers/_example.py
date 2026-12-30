@@ -1,3 +1,5 @@
+# Copyright 2026 Broil contributors
+# SPDX-License-Identifier: Apache-2.0
 """External example handlers. Python and their tools own the secret material they receive."""
 import getpass
 import os

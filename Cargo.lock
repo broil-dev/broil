@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "broil"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "broil-cli",
  "broil-core",
@@ -171,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "broil-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "broil-command",
  "broil-config",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "broil-command"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64ct",
  "broil-config",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "broil-config"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "broil-core",
  "saphyr",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "broil-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bech32",
  "getrandom 0.4.3",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "broil-remote"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "broil-config",
  "broil-core",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "broil-secrets"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes",
  "aes-gcm",

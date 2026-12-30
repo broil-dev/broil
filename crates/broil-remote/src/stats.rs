@@ -16,8 +16,8 @@ use russh::keys::Algorithm;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::auth::{self, AuthContext};
-use crate::check::RemoteSignal;
 use crate::exec::ExecBackend;
+use crate::exec::RemoteSignal;
 pub use crate::jobs::RequestedJobs;
 use crate::jobs::resolve_jobs;
 use crate::known_hosts::{AliasState, KnownHostsStore, StoreError};
@@ -195,7 +195,7 @@ pub struct StatsCategoryResult {
     pub diagnostic: Option<String>,
     pub dispatched: bool,
     pub remote_status: Option<i32>,
-    pub remote_signal: Option<crate::check::RemoteSignal>,
+    pub remote_signal: Option<RemoteSignal>,
     pub possible_staging_residue: bool,
 }
 
@@ -310,7 +310,7 @@ pub struct StatsTargetResult {
     pub diagnostic: Option<String>,
     pub dispatched: bool,
     pub remote_status: Option<i32>,
-    pub remote_signal: Option<crate::check::RemoteSignal>,
+    pub remote_signal: Option<RemoteSignal>,
     pub possible_staging_residue: bool,
     pub categories: Vec<StatsCategoryResult>,
 }
@@ -1700,7 +1700,11 @@ fn plan_job(
         machine: machine.name.clone(),
         address: machine.address.clone(),
         port: machine.port,
-        target_alias: crate::alias::target_alias(root, &inventory.environment, &machine.name),
+        target_alias: crate::alias::target_alias(
+            root,
+            inventory.machine_trust_environment(&machine.name),
+            &machine.name,
+        ),
         route: machine.route.clone(),
         jump,
         canonical_profile: machine.canonical_profile.clone(),
@@ -1739,9 +1743,11 @@ fn plan_jump(
 fn plan_stats_jump(root: &Path, inventory: &EffectiveInventory, jump: &EffectiveJump) -> StatsJump {
     let alias = match jump.scope {
         JumpScope::Root => crate::alias::root_jump_alias(root, &jump.name),
-        JumpScope::Environment => {
-            crate::alias::env_jump_alias(root, &inventory.environment, &jump.name)
-        }
+        JumpScope::Environment => crate::alias::env_jump_alias(
+            root,
+            inventory.jump_trust_environment(&jump.name),
+            &jump.name,
+        ),
     };
     StatsJump {
         name: jump.name.clone(),

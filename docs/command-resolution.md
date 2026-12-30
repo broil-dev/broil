@@ -1,23 +1,20 @@
 # Command Resolution
 
-Broil resolves a command by finding a complete command path.
+Broil runs built-in commands only. A command resolves by naming a complete
+built-in leaf; nothing else provides a command.
 
 ## Rules
 
-1. Complete built-in commands win first.
-2. Complete configured aliases win next.
-3. Eligible executable files under `broil/bin` are tried last.
-4. Groups are prefixes, not commands.
-5. Once a command is selected, it owns every remaining token.
-6. Aliases expand once and then skip alias lookup.
-
-Built-in matching happens before config loading. Help and version forms that do
-not need project config run immediately. Other complete built-ins, partial
-built-ins, and unknown command paths load and validate config before aliases or
-executable commands can run.
-
-Executable lookup is lazy. Broil does not inspect `broil/bin` after a complete
-built-in or alias is selected.
+1. Leading `--file <path>` pairs are read. The next token is the command.
+2. `help`, `version` and `nerdctl` run before any project config is read, so
+   they work in any directory.
+3. Every other command loads and validates the project config first. A config
+   error ends the command with its message and exit `1`.
+4. The command and its tokens must name a built-in leaf. Once a leaf is
+   selected, it owns every remaining token.
+5. A token that names no built-in command is `unknown command <token>`. An
+   unknown or incomplete path inside a group is that group's own usage error.
+   Both exit `2`.
 
 ## Built-In Boundaries
 
@@ -27,7 +24,10 @@ built-in or alias is selected.
 | `env` | `env --help`; otherwise `env <name>` for any first operand | bare `env` |
 | `get` | `get --help`, `get root`, `get name`, `get cfg <dot.path>` | bare `get`, missing or unknown selector |
 | `remote` | `remote --help`, `remote <verb> --help`, recognized `remote <verb>` | bare `remote`, unknown second token |
-| `image` | Immediate group/leaf `--help`; the thirteen [image leaves](images.md) | Bare `image`, `image record`, `image builder`; unknown or option-shaped group descendant |
+| `secrets` | group and leaf `--help`; each [secrets leaf](secrets.md) | bare group, unknown descendant |
+| `image` | `image --help`, `image build --help`, `image build` ([Build project images](images.md)) | bare `image`, any other token after `image` |
+| `k3s` | group and leaf `--help`; each [K3s leaf](k3s.md) | bare group, unknown descendant |
+| `nerdctl` | `nerdctl [args...]`, every later token passed to nerdctl, `--help` included ([Run images with broil nerdctl](images.md#run-images-with-broil-nerdctl)) | none |
 | `help` | `help [topic]` | none |
 | `version` | `version` | none |
 | root shorthand | `--help`, `--version` | none |
@@ -37,38 +37,25 @@ After `--file <path>` is consumed, a missing command is a usage error.
 
 Command-local help is recognized only at its documented position. For example,
 `broil run --help` prints run help, while `broil run build --help` passes
-`--help` to the `build` script.
-
-## Coexistence
-
-A complete built-in wins over an alias or executable with the same path.
-Partial built-ins continue to aliases and executable commands:
-
-| Setup | Invocation | Result |
-| --- | --- | --- |
-| Alias leaf `get.report` | `broil get report` | Alias leaf |
-| Built-in `get name` and alias `get.name` | `broil get name` | Built-in |
-| File `broil/bin/get/nodes` | `broil get nodes` | Executable, when no alias leaf completes |
-| Top-level alias leaf `run` | `broil run` | Alias leaf |
-| Alias child `run.quick` | `broil run quick` | Built-in `run <script>` |
-| Alias child `image.build` or file `broil/bin/image/build` | `broil image build` | Built-in, including its missing-operand error |
-| Alias leaf `image.record` | `broil image record` | Alias leaf; the built-in path is a group |
-
-A shorter alias leaf wins before executable lookup when no built-in completes.
-For example, alias leaf `db` receives `migrate` from `broil db migrate` and
-therefore shadows executable path `db/migrate`.
-
-Expanded aliases use built-ins first and executable commands second. Appended
-arguments can complete a built-in operand or an executable command group chain.
+`--help` to the `build` script. `broil help <topic>` names a built-in command
+or one of its leaves and groups; any other topic is `unknown help topic
+<topic>`.
 
 ## Diagnostics
 
-If no command is selected, Broil reports the most specific available diagnostic:
+Usage diagnostics exit `2`:
 
-1. executable command group failure;
-2. retained built-in partial;
-3. retained alias partial;
-4. generic unknown command.
+```text
+broil: missing command
+broil: unknown command deploy
+broil: unknown help topic deploy
+broil: missing <script> after run
+broil: missing <name> after env
+broil: unexpected operand extra
+broil: missing remote command
+broil: unknown remote command check
+```
 
-Usage diagnostics exit `2`. Runtime failures, such as unreadable config or
-failed executable launch, exit `1`.
+Runtime failures, such as an unreadable config or a failed launch, exit `1`.
+A short name for a longer command is a script ([Short names and project
+executables](scripts-and-environments.md#short-names-and-project-executables)).

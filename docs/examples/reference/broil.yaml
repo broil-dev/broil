@@ -1,0 +1,71 @@
+# The reference example: one Ubuntu 24.04 VM, its own controller and the only member of K3s target `local`,
+# serving environments dev and ci. scripts/set-vm-address.sh writes the VM's address into the target.
+remote:
+  defaults: {canonical_auth: vm-key}
+  auth_profiles:
+    vm-key:
+      user: broil
+      public_key:
+        identities: [{file: {path: local/ssh/id_ed25519}}]
+  privilege_profiles:
+    root: {method: sudo}
+
+secrets:
+  store: broil/secrets
+  project: reference
+  set: vm
+  inject: true
+  exports:
+    REFERENCE_DB_PASSWORD: db-password
+
+local_images:
+  root_context: reference-root
+  registry.reference.test/services/api:    {context: services/api, groups: [app]}
+  registry.reference.test/services/web:    {context: services/web, groups: [app]}
+  registry.reference.test/services/worker: {context: services/worker, groups: [app]}
+  registry.reference.test/tests/suite:     {context: tests, groups: [test]}
+
+environments:
+  dev:
+    env_vars:
+      REFERENCE_ENV: dev
+      REFERENCE_NAMESPACE: reference-dev
+      REFERENCE_DOMAIN: dev.reference.test
+      REFERENCE_UDP_PORT: "7882"
+      REFERENCE_LIVE_MOUNT: "1"
+    scripts:
+      deploy: deploy/deploy.sh
+      check: deploy/check.sh
+      test_lint: scripts/run-suite.sh lint
+      test_unit: scripts/run-suite.sh unit "$@"
+      test_int: scripts/run-suite.sh int "$@"
+    remote:
+      machines:
+        vm: {address: 127.0.0.1}
+    k3s:
+      local:
+        version: v1.36.4+k3s1
+        members:
+          - machine: vm
+            role: server
+            name: vm-1
+            node_ip: 192.0.2.10
+            interface: eth0
+            labels: {reference.test/data: "true"}
+        api:
+          endpoint: https://192.0.2.10:6443
+          tls_sans: [192.0.2.10]
+        registration_endpoint: https://192.0.2.10:6443
+        network: {pod_cidr: 10.42.0.0/16, service_cidr: 10.43.0.0/16, cluster_dns: 10.43.0.10}
+        credentials:
+          server_token: {set: reference/vm, key: server-token}
+          agent_token: {set: reference/vm, key: agent-token}
+        privilege: root
+  ci:
+    $extends: environments.dev
+    env_vars:
+      REFERENCE_ENV: ci
+      REFERENCE_NAMESPACE: reference-ci
+      REFERENCE_DOMAIN: ci.reference.test
+      REFERENCE_UDP_PORT: "7892"
+      REFERENCE_LIVE_MOUNT: "0"

@@ -1,6 +1,5 @@
 // Copyright 2026 Broil contributors
 // SPDX-License-Identifier: Apache-2.0
-//! Fixed-capacity private storage; no growth or printable byte representation.
 
 use super::common::{Failure, Result};
 use zeroize::Zeroize;

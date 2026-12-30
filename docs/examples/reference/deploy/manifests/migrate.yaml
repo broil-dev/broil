@@ -1,0 +1,17 @@
+# The one-off migration pod that deploy/migrate.sh creates, watches and deletes.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${REFERENCE_MIGRATE_POD}
+  namespace: ${REFERENCE_NAMESPACE}
+  labels: {app: reference-migrate, reference.test/db-client: "true"}
+spec:
+  restartPolicy: Never
+  containers:
+    - name: migrate
+      image: registry.reference.test/services/api:latest
+      imagePullPolicy: Never
+      command: [bun, services/api/migrate.ts]
+      env:
+        - name: REFERENCE_DB_PASSWORD
+          valueFrom: {secretKeyRef: {name: reference-db, key: password}}

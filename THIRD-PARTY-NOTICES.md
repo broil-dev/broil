@@ -1,13 +1,13 @@
 # Third-Party Notices
 
-This generated notice applies only to the `broil` 0.2.0 executable for
+This generated notice applies only to the `broil` 0.3.0 executable for
 `x86_64-unknown-linux-gnu`. It is not a generic or cross-target notice.
 
 ## Closure identity
 
-- Release version: `v0.2.0`.
-- Root `Cargo.lock` SHA-256: `906340dd10711ff5d1e8d5e8e69486d939009aed2912f5e188a01ffab00d0345`.
-- Binary root: `broil 0.2.0`.
+- Release version: `v0.3.0`.
+- Root `Cargo.lock` SHA-256: `0d778786b4f4a1ec95d620fe86f914bc75eee37273d4e0cbaa7d4f35ac7a872c`.
+- Binary root: `broil 0.3.0`.
 - Target: `x86_64-unknown-linux-gnu`.
 - Selected locked normal closure: 176 packages (7 first-party trace packages and 169 third-party packages).
 - Filter: Cargo normal dependency edges and their resolved features only; build, development, and test-only edges and feature requests are excluded.
@@ -201,7 +201,7 @@ No selected package supplied a file named `NOTICE*`; source-specific `COPYRIGHT*
 
 - Package: `russh 0.62.5` at `crates/vendor/russh-0.62.5/`; Git tree identity for this vendored package: `72a18b698711d07bf9d3201ff0c90668ee8ad20d`.
 - Its own `LICENSE.txt` is retained below (SHA-256 `cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30`).
-- Provenance: `docs/provenance/russh-0.62.5.md` (SHA-256 `925c35e6ecbcb3c226b355b97fbaa14a6bd2c48a508ec6f3015bab80528f1a3c`).
+- Provenance: `docs/provenance/russh-0.62.5.md` (SHA-256 `be3774b635b404d8bc1bcdaf7ef8376d5be97800d21e712a7b1fde4d987dbb73`).
 - The 14 modified or added source files retain Broil modification notices pointing at the release-carried `docs/provenance/russh-0.62.5.md` record:
   - `crates/vendor/russh-0.62.5/src/auth.rs`
   - `crates/vendor/russh-0.62.5/src/channels/channel_ref.rs`

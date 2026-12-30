@@ -1,16 +1,9 @@
 // Copyright 2026 Broil contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::provenance::{recipe_hash, recipe_identity, undispatched_transport};
-use super::session::{Mode, Session};
-use super::{Failure, Result, Snapshot, bootstrap, canonical, require, rpc, schema, server};
-use crate::k3s::protocol;
+use super::provenance::recipe_identity;
+use super::{Failure, Result, Snapshot, canonical, require, schema, server};
 use serde_json::{Value, json};
-
-fn succeeded(scope: &Value, snapshot: &Snapshot) -> bool {
-    super::report::report(scope, "show", std::slice::from_ref(snapshot))
-        .is_ok_and(|report| report["outcome"] == "succeeded" && report["cleanup_unknown"] == false)
-}
 
 pub(super) fn join_selection(servers: &[&Value], destination: &str) -> Result<bool> {
     require(
@@ -37,36 +30,6 @@ pub(super) fn join_selection(servers: &[&Value], destination: &str) -> Result<bo
         Failure::Configuration,
     )?;
     Ok(selected < pending)
-}
-
-pub(super) fn replacement_order<T>(
-    servers: &mut Vec<T>,
-    selected: usize,
-    published: impl Fn(&T) -> bool,
-) -> bool {
-    let replacing =
-        !published(&servers[selected]) && servers[selected + 1..].iter().any(&published);
-    if replacing {
-        let moved = servers.remove(selected);
-        servers.push(moved);
-    }
-    replacing
-}
-
-pub(super) fn replacement_selection(servers: &[&Value], destination: &str) -> Result<bool> {
-    let selected = servers
-        .iter()
-        .position(|member| member["machine"] == destination)
-        .ok_or(Failure::Configuration)?;
-    require(
-        servers.len() == 3
-            && servers
-                .iter()
-                .enumerate()
-                .all(|(index, m)| index == selected || m["node_uid"].is_string()),
-        Failure::Configuration,
-    )?;
-    Ok(servers[selected]["node_uid"].is_string())
 }
 
 pub(super) fn admit_views(views: &[Value], expected_peers: &[String]) -> Result<()> {
@@ -103,819 +66,877 @@ pub(super) fn admit_views(views: &[Value], expected_peers: &[String]) -> Result<
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn recipe_events(
-    context: &rpc::Context<'_>,
-    previous: &[Snapshot],
-    members: &Value,
-    resources: &[Value],
-    operation: &str,
-    attempt: &str,
-    source_recipe: &Value,
-    repeat: bool,
-) -> Result<Vec<Value>> {
-    let selected_machine = resources.get(1).ok_or(Failure::Integrity)?["machine"]
-        .as_str()
-        .ok_or(Failure::Integrity)?;
-    let mut servers: Vec<_> = members
-        .as_array()
-        .ok_or(Failure::Integrity)?
-        .iter()
-        .filter(|m| m["role"] == "server")
-        .collect();
-    let mut selected = servers
-        .iter()
-        .position(|m| m["machine"] == selected_machine)
-        .ok_or(Failure::Configuration)?;
-    let replacing = replacement_order(&mut servers, selected, |m| m["node_uid"].is_string());
-    if replacing {
-        selected = servers.len() - 1;
+
+use super::controller::Context;
+use super::session::{Local, Opening, Recorder};
+use crate::k3s::host::procedures::{
+    Records, access as host_access, membership as host_membership, server as host_server, tokens,
+};
+use broil_core::k3s::Role;
+
+pub(super) fn completed(snapshot: &Snapshot) -> bool {
+    let kind = |t: &str| {
+        snapshot
+            .observations
+            .iter()
+            .any(|o| o["event"]["type"] == t)
+    };
+    kind("recovery") && !kind("failure")
+}
+
+pub(super) fn host_records(
+    context: &Context<'_>,
+    owner: &Value,
+    member: &Value,
+    identity: Option<&Value>,
+) -> Records {
+    let scope = &context.scope;
+    Records {
+        claim: json!({"schema":1,"kind":"machine-claim","scope":scope,"owner":owner["owner"],
+            "member":member,"participants_sha256":owner["participants_sha256"]}),
+        ownership: json!({"schema":1,"owner":owner["owner"],
+            "scope":{"project":scope["project"],"environment":scope["environment"],"target":scope["target"]},
+            "machine":member,"cluster":owner["cluster"],
+            "data":identity.map_or(Value::Null, |i| i["data"].clone())}),
+        profile_sha256: crate::k3s::host::layout::profile_sha256(),
     }
-    let published = servers
+}
+
+pub(super) fn recorded_identity(history: &[Snapshot], member: &Value) -> Option<Value> {
+    history
         .iter()
-        .take_while(|m| !m["node_uid"].is_null())
-        .count();
+        .flat_map(|s| {
+            s.observations
+                .iter()
+                .map(move |o| (s.request["sequence"].as_u64(), o))
+        })
+        .filter(|(_, o)| {
+            let event = &o["event"];
+            event["type"] == "lifecycle-installation"
+                && event["member"]["machine"] == member["machine"]
+                && event["identity"]["node_uid"] == member["node_uid"]
+                && member["node_uid"].is_string()
+        })
+        .max_by_key(|(sequence, o)| (*sequence, o["sequence"].as_u64()))
+        .map(|(_, o)| o["event"]["identity"].clone())
+}
+
+pub(super) fn published_records(
+    context: &Context<'_>,
+    owner: &Value,
+    history: &[Snapshot],
+    member: &Value,
+) -> Result<Records> {
+    let identity = recorded_identity(history, member).ok_or(Failure::Ownership)?;
+    require(identity["cluster"] == owner["cluster"], Failure::Ownership)?;
+    Ok(host_records(context, owner, member, Some(&identity)))
+}
+
+pub(super) fn installed_recipe(
+    history: &[Snapshot],
+    member: &Value,
+) -> Result<(Value, &'static str)> {
+    let found = history
+        .iter()
+        .filter(|s| completed(s))
+        .flat_map(|s| {
+            s.observations
+                .iter()
+                .map(move |o| (s.request["sequence"].as_u64(), o))
+        })
+        .filter_map(|(sequence, o)| {
+            let kind = match o["event"]["type"].as_str()? {
+                "lifecycle-recipe" => "initial",
+                "server-join-recipe" => "join",
+                "agent-join-recipe" => "agent",
+                _ => return None,
+            };
+            (o["event"]["recipe"]["member"]["machine"] == member["machine"]).then(|| {
+                (
+                    sequence,
+                    o["sequence"].as_u64(),
+                    kind,
+                    &o["event"]["recipe"],
+                )
+            })
+        })
+        .max_by_key(|(sequence, observation, _, _)| (*sequence, *observation))
+        .ok_or(Failure::Ownership)?;
+    Ok((found.3.clone(), found.2))
+}
+
+pub(super) fn config_bytes(recipe: &Value) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(&recipe["config"]).map_err(|_| Failure::Integrity)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+pub(super) fn installation(recipe: &Value, role: Role) -> Result<host_server::Installation> {
+    let text = |value: &Value| value.as_str().map(str::to_owned).ok_or(Failure::Integrity);
+    Ok(host_server::Installation {
+        role,
+        config: config_bytes(recipe)?,
+        k3s_sha256: text(&recipe["executable"]["sha256"])?,
+        images: host_server::Asset {
+            filename: text(&recipe["archive"]["filename"])?,
+            size: recipe["archive"]["size"]
+                .as_u64()
+                .ok_or(Failure::Integrity)?,
+            sha256: text(&recipe["archive"]["sha256"])?,
+        },
+        node: text(&recipe["config"]["node-name"])?,
+        version: text(&recipe["version"])?,
+    })
+}
+
+pub(super) fn class_name(class: host_server::Class) -> &'static str {
+    use host_server::Class;
+    match class {
+        Class::Absent | Class::Activating => "absent",
+        Class::Activated => "activated",
+        Class::Started => "started",
+        Class::Owned => "owned",
+        Class::Foreign => "foreign",
+    }
+}
+
+fn publication_name(publication: host_server::Publication) -> &'static str {
+    match publication {
+        host_server::Publication::Unpublished => "unpublished",
+        host_server::Publication::Interrupted => "interrupted",
+        host_server::Publication::Published => "published",
+    }
+}
+
+fn ready_name(ready: host_server::Ready) -> &'static str {
+    match ready {
+        host_server::Ready::Ready => "ready",
+        host_server::Ready::NotReady => "not-ready",
+        host_server::Ready::Unobserved => "unobserved",
+    }
+}
+
+pub(super) fn readiness_of(observation: Option<&host_server::Observation>) -> Value {
+    let (api, quorum, nodes) =
+        observation.map_or(("unobserved", "unobserved", "unobserved"), |o| {
+            (
+                ready_name(o.readiness.api),
+                ready_name(o.readiness.quorum),
+                ready_name(o.readiness.nodes),
+            )
+        });
+    json!({"api":api,"quorum":quorum,"nodes":nodes,"services":"unobserved",
+        "storage":"unobserved","publication":"unobserved"})
+}
+
+pub(super) fn installation_event(
+    member: &Value,
+    class: &str,
+    publication: &str,
+    readiness: Value,
+    identity: Option<&Value>,
+) -> Value {
+    json!({"type":"lifecycle-installation","member":member,"class":class,
+        "publication_state":publication,"activation":null,"readiness":readiness,
+        "identity":identity.cloned().unwrap_or(Value::Null)})
+}
+
+pub(super) fn observed_identity(
+    owner: &Value,
+    observed: &host_server::Observation,
+) -> Result<Value> {
+    let identity = observed.identity.as_ref().ok_or(Failure::Readiness)?;
+    let cluster = json!({"uid":identity.cluster_uid,"ca_sha256":identity.ca_sha256});
+    require(cluster == owner["cluster"], Failure::Ownership)?;
+    Ok(json!({"cluster":cluster,"node_uid":identity.node_uid,"data":identity.data}))
+}
+
+pub(super) fn owner_with_uid(owner: &Value, index: usize, uid: &Value) -> Result<Value> {
+    let mut next = owner.clone();
+    next["previous_generation"] = owner["generation"].clone();
+    next["generation"] = json!(super::session::fresh()?);
+    next["created_ms"] = json!(super::session::now()?);
+    let member = next["members"].get_mut(index).ok_or(Failure::Integrity)?;
+    member["node_uid"] = uid.clone();
     require(
-        servers.len() == 3
-            && (1..3).contains(&selected)
-            && (repeat && selected < published || !repeat && selected == published)
-            && servers[published..].iter().all(|m| m["node_uid"].is_null()),
+        next["participants_sha256"] == super::participants(&next["members"])?,
+        Failure::Integrity,
+    )?;
+    Ok(next)
+}
+
+pub(super) fn node_ip(context: &Context<'_>, member: &Value) -> Result<String> {
+    context
+        .selected
+        .declaration
+        .members
+        .iter()
+        .find(|m| m.machine == member["machine"])
+        .map(|m| m.node_ip.to_string())
+        .ok_or(Failure::Configuration)
+}
+
+pub(super) fn owned_members(context: &Context<'_>, owner: &Value) -> Result<Vec<Value>> {
+    require(
+        owner["scope"] == context.scope && !owner["cluster"].is_null(),
+        Failure::Readiness,
+    )?;
+    let declared = context.members()?;
+    let members = owner["members"].as_array().ok_or(Failure::Integrity)?;
+    let unpublished = |m: &Value| {
+        let mut m = m.clone();
+        m["node_uid"] = Value::Null;
+        m
+    };
+    require(
+        declared.as_array().is_some_and(|d| {
+            d.len() == members.len() && d.iter().zip(members).all(|(d, m)| *d == unpublished(m))
+        }),
         Failure::Configuration,
     )?;
-    let mut installed = Vec::new();
-    let mut events = Vec::new();
-    let published_servers: Vec<Value> = servers
-        .iter()
-        .take(published)
-        .map(|m| (*m).clone())
-        .collect();
-    for member in servers.iter().take(published) {
-        let initial = source_recipe["member"]["machine"] == member["machine"];
-        let mut recipe = if initial {
-            source_recipe.clone()
-        } else {
-            let prior = previous
-                .iter()
-                .filter(|s| s.request["action"] == "join-server" && succeeded(&context.scope, s))
-                .find(|s| {
-                    s.observations.iter().any(|o| {
-                        o["event"]["type"] == "server-join-recipe"
-                            && o["event"]["recipe"]["member"]["machine"] == member["machine"]
-                    })
-                })
-                .ok_or(Failure::Ownership)?;
-            let original = &prior
-                .observations
-                .iter()
-                .find(|o| o["event"]["type"] == "server-join-recipe")
-                .ok_or(Failure::Integrity)?["event"]["recipe"];
-            let mut recipe = original.clone();
-            recipe["operation"] = json!(operation);
-            recipe["attempt"] = json!(attempt);
-            recipe["members"] = members.clone();
-            recipe["member"] = (*member).clone();
-            recipe["source"] = super::acting_first(&published_servers, &member["machine"])
-                .ok_or(Failure::Ownership)?
-                .clone();
-            recipe
-        };
-        if initial {
-            recipe["operation"] = json!(operation);
-            recipe["attempt"] = json!(attempt);
-            recipe["members"] = members.clone();
-            recipe["member"] = (*member).clone();
-        } else {
-            recipe["installed"] = json!(installed.clone());
-        }
-        let identity = recipe_identity(&recipe)?;
-        if !initial {
-            let original = previous
-                .iter()
-                .filter(|s| s.request["action"] == "join-server")
-                .flat_map(|s| &s.observations)
-                .find(|o| {
-                    o["event"]["type"] == "server-join-recipe"
-                        && o["event"]["recipe"]["member"]["machine"] == member["machine"]
-                })
-                .ok_or(Failure::Ownership)?;
-            require(
-                identity == recipe_identity(&original["event"]["recipe"])?,
-                Failure::Ownership,
-            )?;
-        }
-        installed.push(json!({"member":member,"recipe_identity_sha256":identity}));
-        events.push(json!({"type":"server-recipe","recipe_kind":if initial {"initial"} else {"join"},"recipe":recipe}));
-    }
-    for event in events.iter_mut().filter(|e| e["recipe_kind"] == "join") {
-        event["recipe"]["installed"] = json!(installed.clone());
-    }
+    Ok(members.clone())
+}
 
-    if repeat {
-        let mut selected_recipe = events[selected]["recipe"].clone();
-        selected_recipe["installed"] = json!(installed);
-        require(
-            recipe_identity(&selected_recipe)? == recipe_identity(&events[selected]["recipe"])?,
-            Failure::Ownership,
-        )?;
-        events.push(json!({"type":"server-join-recipe","recipe":selected_recipe}));
-        return Ok(events);
-    }
-    let prepared = if replacing {
-        bootstrap::replacement_generation(context, previous, selected_machine)
-    } else {
-        bootstrap::selection_generation(context, previous, members, selected_machine)?
-    }
-    .ok_or(Failure::Readiness)?;
-    let marker = &prepared["event"]["marker"];
-    let generation = prepared["event"]["resource"]["generation"].clone();
+#[allow(clippy::too_many_arguments)]
+fn fresh_join_recipe(
+    context: &Context<'_>,
+    owner: &Value,
+    creation: &Value,
+    members: &[Value],
+    selected: &Value,
+    installed: &[Value],
+    operation: &str,
+    attempt: &str,
+) -> Result<Value> {
+    let owner_id = owner["owner"].as_str().ok_or(Failure::Integrity)?;
     let declared = context
         .selected
         .declaration
         .members
         .iter()
-        .find(|m| m.machine == selected_machine)
+        .find(|m| m.machine == selected["machine"])
         .ok_or(Failure::Configuration)?;
-    let mut config = server::rendered_config(context, context_owner(source_recipe)?, declared);
-    config
-        .as_object_mut()
-        .ok_or(Failure::Integrity)?
-        .remove("cluster-init");
-    config["server"] = json!(crate::k3s::origin(
-        &context.selected.declaration.registration_endpoint
-    ));
-    let source = &events[0]["recipe"];
-    let recipe = json!({"schema":2,"scope":context.scope,"owner":source["owner"],
-        "operation":operation,"attempt":attempt,"source":servers[0],"member":servers[selected],
-        "members":members,"cluster":context_owner_cluster(previous)?,"installed":installed,
-        "assets":{"generation":generation,"marker_sha256":protocol::digest(&canonical(marker)?)},
-        "input":{"generation":resources[1]["generation"]},"source_input":resources[0],
-        "version":source["version"],"executable":source["executable"],"archive":source["archive"],
-        "guard_sha256":source["guard_sha256"],"unit_sha256":source["unit_sha256"],
-        "config":config,"api_endpoint":source["api_endpoint"]});
+    let mut config = server::rendered_config(context, owner_id, declared);
+    let fields = config.as_object_mut().ok_or(Failure::Integrity)?;
+    fields.remove("cluster-init");
+    let mut labels = fields["node-label"].as_array().cloned().unwrap_or_default();
+    labels.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    fields.insert("node-label".into(), json!(labels));
+    fields.insert(
+        "server".into(),
+        json!(crate::k3s::origin(
+            &context.selected.declaration.registration_endpoint
+        )),
+    );
+    let mut bytes = serde_json::to_vec(&config).map_err(|_| Failure::Integrity)?;
+    bytes.push(b'\n');
+    let list = crate::k3s::host::guard::checksum_list(Role::Server, owner_id, &bytes);
+    let recipe = json!({"schema":3,"scope":context.scope,"owner":owner_id,"operation":operation,
+        "attempt":attempt,"source":members[0],"member":selected,"members":members,
+        "cluster":owner["cluster"],"installed":installed,"version":creation["version"],
+        "executable":creation["executable"],"archive":creation["archive"],
+        "guard_sha256":crate::k3s::host::guard::guard_sha256(&list),
+        "unit_sha256":crate::k3s::protocol::digest(server::unit_text(owner_id).as_bytes()),
+        "config":config,"api_endpoint":creation["api_endpoint"]});
     schema::validate(&canonical(&recipe)?, "JoinRecipe", 65_536)?;
-    recipe_hash(&recipe)?;
-    recipe_identity(&recipe)?;
-    events.push(json!({"type":"server-join-recipe","recipe":recipe}));
-    Ok(events)
+    Ok(recipe)
 }
 
-fn context_owner(recipe: &Value) -> Result<&str> {
-    recipe["owner"].as_str().ok_or(Failure::Integrity)
-}
-
-fn context_owner_cluster(previous: &[Snapshot]) -> Result<Value> {
-    let cluster = previous.first().ok_or(Failure::Ownership)?.owner["cluster"].clone();
-    require(!cluster.is_null(), Failure::Ownership)?;
-    Ok(cluster)
-}
-
-pub(super) fn preflight(
-    context: &rpc::Context<'_>,
-    owner: &Value,
-    request: &Value,
-    attempt: &Value,
-    recipes: &[Value],
+pub(super) fn reconstructed(
+    original: &Value,
+    member: &Value,
     members: &[Value],
-) -> Result<()> {
-    fn length(value: &Value) -> Result<usize> {
-        Ok(canonical(value)?.len())
-    }
-    fn add(parts: &[usize]) -> Result<usize> {
-        parts.iter().try_fold(0usize, |total, part| {
-            total.checked_add(*part).ok_or(Failure::Bound)
-        })
-    }
-    let request_bytes = canonical(request)?;
-    schema::validate(&request_bytes, "request", 262_144)?;
-    require(request_bytes.len() < 262_144, Failure::Bound)?;
-    let owner_bytes = canonical(owner)?;
-    schema::validate(&owner_bytes, "owner", 65_536)?;
-    require(owner_bytes.len() < 65_536, Failure::Bound)?;
-    let attempt_bytes = canonical(attempt)?;
-    schema::validate(&attempt_bytes, "attempt", 65_536)?;
-    require(attempt_bytes.len() < 65_536, Failure::Bound)?;
-    let resources = request["resources"].as_array().ok_or(Failure::Integrity)?;
-    require(resources.len() == 2 && members.len() <= 128, Failure::Bound)?;
-    let widest_resource = resources
-        .iter()
-        .max_by_key(|resource| length(resource).unwrap_or(usize::MAX))
-        .ok_or(Failure::Integrity)?;
-    require(length(widest_resource)? <= 512, Failure::Bound)?;
-    let repeat = request["consumer"].is_null();
-    let mut recipe_bytes = 0usize;
-    let mut recipe_records = 0usize;
-    for event in recipes {
-        recipe_bytes = recipe_bytes.max(length(&event["recipe"])?);
-        let observation = json!({"schema":1,"kind":"observation","scope":context.scope,
-            "owner":request["owner"],"operation":request["operation"],"sequence":4096,
-            "recorded_ms":u64::MAX,"producer_ms":null,
-            "source":{"kind":"controller","machine":null},"attempt":attempt["attempt"],
-            "step":null,"dispatch":null,"event":event});
-        let bytes = canonical(&observation)?;
-        schema::validate(&bytes, "observation", 65_536)?;
-        require(bytes.len() < 65_536, Failure::Bound)?;
-        recipe_records = add(&[recipe_records, bytes.len() + 1])?;
-    }
-    let mut binding_bytes = 0usize;
-    for member in members {
-        let binding = json!({"scope":context.scope,"owner":request["owner"],
-            "operation":request["operation"],"attempt":attempt["attempt"],
-            "step":u32::MAX,"dispatch":"f".repeat(32),"recipient":member,
-            "receiver_generation":u64::MAX,"request_sha256":"f".repeat(64),
-            "participants_sha256":request["participants_sha256"],
-            "fingerprints":context.fingerprints});
-        let size = length(&binding)?;
-        require(size <= 4096, Failure::Bound)?;
-        binding_bytes = binding_bytes.max(size);
-        let widest_membership = json!({"cluster":server::widest_identity()["cluster"],
-            "observer":member["machine"],"node_uid":"x".repeat(128),"healthy":true,
-            "members":(0..3).map(|id| json!({"id":u64::MAX - id,"name":"x".repeat(262),
-                "peer_urls":["https://255.255.255.255:2380"],
-                "client_urls":["https://255.255.255.255:2379"],"learner":false}))
-                .collect::<Vec<_>>()});
-        for event in recipes {
-            for (action, reserve) in [
-                ("inspect-owned-server", 16_388usize),
-                ("inspect-join", 16_388),
-                ("observe-membership", 16_388),
-                ("activate-join", 16_388),
-                ("start-join", 16_388),
-                ("observe-join", 16_388),
-                ("publish-member", 16_388),
-                ("prepare-join-source", 8_196),
-            ] {
-                if repeat && action == "prepare-join-source" {
-                    continue;
-                }
-                let payload = if action == "prepare-join-source" {
-                    json!({"recipe":event["recipe"],"resource":widest_resource,
-                        "projection":request["consumer"]["projection"]})
-                } else {
-                    json!({"recipe_kind":event["recipe_kind"],"recipe":event["recipe"],
-                        "identity":server::widest_identity(),"membership":widest_membership,"removed":null})
-                };
-                let header = json!({"protocol":"broil-k3s-lifecycle","version":1,
-                    "action":action,"request_id":"f".repeat(32),"binding":binding,
-                    "remaining_ms":7_200_000,"payload":payload});
-                require(
-                    add(&[14, length(&header)?, reserve])? <= 65_536,
-                    Failure::Bound,
-                )?;
-            }
-        }
-    }
-    require(
-        add(&[binding_bytes * 3, recipe_bytes, 16_384, 2048])? < 65_536,
-        Failure::Bound,
-    )?;
-    let count = attempt["steps"].as_array().ok_or(Failure::Integrity)?.len();
-    let servers = 3usize;
-    let lifecycle_slots = if repeat {
-        3 + 2 * servers + 1
-    } else {
-        3 + 5 * servers + 4
-    };
-    let membership_slots = if repeat {
-        2 * servers + 1
-    } else {
-        5 * servers + 1
-    };
-    let fixed_slot = add(&[binding_bytes * 3, 2048])?;
-    let report_bound = add(&[
-        request_bytes.len() + 1,
-        attempt_bytes.len() + 1,
-        owner_bytes.len() + 1,
-        recipe_records * 2,
-        count.checked_mul(fixed_slot).ok_or(Failure::Bound)?,
-        lifecycle_slots
-            .checked_mul(recipe_bytes * 2)
-            .ok_or(Failure::Bound)?,
-        membership_slots.checked_mul(16_384).ok_or(Failure::Bound)?,
-    ])?;
-    require(report_bound <= 1_048_576, Failure::Bound)
-}
-
-pub(super) fn owned_events_for_create(
-    context: &rpc::Context<'_>,
-    previous: &[Snapshot],
-    members: &Value,
+    installed: &[Value],
     operation: &str,
     attempt: &str,
-    source_recipe: &Value,
-) -> Result<Vec<Value>> {
-    let published: Vec<_> = members
-        .as_array()
-        .ok_or(Failure::Integrity)?
-        .iter()
-        .filter(|m| m["role"] == "server" && !m["node_uid"].is_null())
-        .collect();
-    if published.len() <= 1 {
-        return Ok(Vec::new());
+) -> Result<Value> {
+    let mut recipe = original.clone();
+    recipe["operation"] = json!(operation);
+    recipe["attempt"] = json!(attempt);
+    recipe["members"] = json!(members);
+    recipe["member"] = member.clone();
+    if recipe.get("source").is_some() {
+        recipe["source"] = members[0].clone();
+        recipe["installed"] = json!(installed);
     }
-    let last = published.last().ok_or(Failure::Integrity)?;
-    let prior = previous
-        .iter()
-        .find(|s| {
-            s.request["action"] == "join-server"
-                && succeeded(&context.scope, s)
-                && s.observations.iter().any(|o| {
-                    o["event"]["type"] == "server-join-recipe"
-                        && o["event"]["recipe"]["member"]["machine"] == last["machine"]
-                })
-        })
-        .ok_or(Failure::Ownership)?;
-    let pair = prior.request["resources"]
-        .as_array()
-        .ok_or(Failure::Integrity)?;
-    Ok(recipe_events(
-        context,
-        previous,
-        members,
-        pair,
-        operation,
-        attempt,
-        source_recipe,
-        true,
-    )?
-    .into_iter()
-    .filter(|event| event["type"] == "server-recipe" && event["recipe_kind"] == "join")
-    .collect())
+    require(
+        recipe_identity(&recipe)? == recipe_identity(original)?,
+        Failure::Ownership,
+    )?;
+    Ok(recipe)
 }
 
-impl Session<'_> {
-    pub(super) async fn join_server(mut self) -> super::ExecutionResult<Snapshot> {
-        let result = self.join().await;
-        self.local.complete(result, &self.context.clock).await
+pub(super) fn server_recipes(
+    history: &[Snapshot],
+    servers: &[Value],
+    members: &[Value],
+    operation: &str,
+    attempt: &str,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let mut installed = Vec::new();
+    let mut events = Vec::new();
+    for member in servers {
+        let (original, kind) = installed_recipe(history, member)?;
+        require(kind != "agent", Failure::Ownership)?;
+        let recipe = reconstructed(&original, member, members, &installed, operation, attempt)?;
+        installed.push(json!({"member":member,"recipe_identity_sha256":recipe_identity(&recipe)?}));
+        events.push(json!({"type":"server-recipe","recipe_kind":kind,"recipe":recipe}));
     }
+    for event in events.iter_mut().filter(|e| e["recipe_kind"] == "join") {
+        event["recipe"]["installed"] = json!(installed);
+    }
+    Ok((events, installed))
+}
 
-    async fn join(&mut self) -> Result<Snapshot> {
-        require(
-            self.local.snapshot()?.request["action"] == "join-server",
-            Failure::Capability,
-        )?;
-        let mut order: Vec<usize> = (0..self.members.len()).collect();
-        order.sort_by(|a, b| {
-            self.members[*a]["machine"]
+const RAW_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+pub(super) fn last_sequence(op: &Recorder<'_>) -> Result<Value> {
+    let snapshot = op.local.snapshot()?;
+    Ok(snapshot.observations.last().ok_or(Failure::Integrity)?["sequence"].clone())
+}
+
+pub(super) struct Observer {
+    pub member: Value,
+    pub records: Records,
+    pub access: host_membership::Access,
+}
+
+pub(super) async fn membership_round(
+    context: &Context<'_>,
+    op: &mut Recorder<'_>,
+    owner: &Value,
+    observers: &[Observer],
+    voters: &[Value],
+) -> Result<Vec<Value>> {
+    let servers: Vec<String> = context
+        .selected
+        .declaration
+        .members
+        .iter()
+        .filter(|m| m.role == Role::Server)
+        .map(|m| m.node_ip.to_string())
+        .collect();
+    let mut views = Vec::new();
+    let mut sequences = Vec::new();
+    for observer in observers {
+        let member = &observer.member;
+        let input = host_membership::MembershipInput {
+            observer: member["machine"].clone(),
+            node: member["member"]
                 .as_str()
-                .cmp(&self.members[*b]["machine"].as_str())
-        });
-        let mut servers: Vec<usize> = (0..self.members.len())
-            .filter(|&i| self.members[i]["role"] == "server")
-            .collect();
-        require(servers.len() == 3, Failure::Configuration)?;
-        let source = self.local.snapshot()?.request["resources"][0]["machine"].clone();
-        let destination = self.local.snapshot()?.request["resources"][1]["machine"].clone();
-        let selected = self
-            .members
-            .iter()
-            .position(|m| m["machine"] == destination)
-            .ok_or(Failure::Integrity)?;
-        if let Some(position) = servers.iter().position(|&i| i == selected) {
-            replacement_order(&mut servers, position, |&i| {
-                self.members[i]["node_uid"].is_string()
-            });
-        }
-        require(
-            self.members[servers[0]]["machine"] == source && servers.contains(&selected),
-            Failure::Ownership,
-        )?;
-        let installed = servers
-            .iter()
-            .take_while(|&&i| !self.members[i]["node_uid"].is_null())
-            .count();
-        let repeat = self.local.snapshot()?.request["consumer"].is_null();
-        require(
-            installed >= 1
-                && (repeat && servers[..installed].contains(&selected)
-                    || !repeat && installed < 3 && servers[installed] == selected),
-            Failure::Configuration,
-        )?;
-
-        let cluster = self.local.snapshot()?.request["cluster"].clone();
-        for &index in &order {
-            let owner = self
-                .inspect_step(index, "owner", Value::Null, Value::Null)
-                .await?;
-            require(
-                owner["status"] == "ok"
-                    && owner["data"]["claim"]["active_attempt"].is_null()
-                    && owner["data"]["ownership"]["cluster"] == cluster
-                    && ["machine", "member", "role", "node_uid"].iter().all(|key| {
-                        owner["data"]["ownership"]["machine"][*key] == self.members[index][*key]
-                    }),
-                Failure::Ownership,
-            )?;
-            self.generations[index] = owner["data"]["claim"]["generation"]
-                .as_u64()
-                .ok_or(Failure::Integrity)?;
-            let writer = self
-                .inspect_step(index, "writer", Value::Null, Value::Null)
-                .await?;
-            require(
-                matches!(writer["status"].as_str(), Some("ok" | "absent")),
-                Failure::Ownership,
-            )?;
-        }
-        for (position, &index) in servers.iter().enumerate() {
-            let tag = if position < installed {
-                "inspect-owned-server"
-            } else if index == selected {
-                "inspect-join"
-            } else {
-                "inspect-installation"
-            };
-            let (recipe, kind, sequence) =
-                self.join_recipe(index, position >= installed && index != selected)?;
-            let payload = if tag == "inspect-installation" {
-                json!({"recipe":recipe,"identity":null})
-            } else {
-                json!({"recipe_kind":kind,"recipe":recipe,"identity":null,"membership":null,"removed":null})
-            };
-            let id = self.next_step;
-            let observed = self
-                .lifecycle_dispatch(id, index, tag, payload, vec![json!(sequence)], false)
-                .await?;
-            require(
-                observed.result["installation"]["class"]
-                    == if position < installed {
-                        "owned"
-                    } else {
-                        "absent"
-                    },
-                Failure::Ownership,
-            )?;
-            self.next_step += 1;
-        }
-        let pair = self.local.snapshot()?.request["resources"]
-            .as_array()
-            .ok_or(Failure::Integrity)?
-            .clone();
-        if !repeat {
-            for resource in &pair {
-                let index = self
-                    .members
-                    .iter()
-                    .position(|m| m["machine"] == resource["machine"])
-                    .ok_or(Failure::Integrity)?;
-                let result = self
-                    .inspect_step(index, "resource", Value::Null, resource.clone())
-                    .await?;
-                require(result["status"] == "absent", Failure::Ownership)?;
-            }
-        }
-        self.membership_round(&servers, installed, false).await?;
-        for &index in &order {
-            self.dispatch(
-                index,
-                "reserve-owner",
-                json!({"members":self.members,"excluded":null,"cluster":cluster,
-                "fingerprints":self.context.fingerprints}),
-                Vec::new(),
-            )
-            .await?;
-        }
-        for &index in &order {
-            self.dispatch(
-                index,
-                "acquire-writer",
-                super::session::acquire_payload(self.local.snapshot()?, &self.members)?,
-                Vec::new(),
-            )
-            .await?;
-        }
-        self.acquired()?;
-        self.mode = Mode::Work;
-        let under_writer = self.membership_round(&servers, installed, false).await?;
-        if repeat {
-            let (recipe, kind, sequence) = self.join_recipe(selected, false)?;
-            require(kind == "join", Failure::Integrity)?;
-            let id = self.next_step;
-            let result = self
-                .lifecycle_dispatch(
-                    id,
-                    selected,
-                    "observe-join",
-                    json!({"recipe_kind":"join","recipe":recipe,"identity":null,"membership":null,"removed":null}),
-                    vec![json!(sequence)],
-                    false,
-                )
-                .await?;
-            require(
-                result.result["installation"]["class"] == "owned"
-                    && result.result["membership"]["healthy"] == true
-                    && result.result["identity"]["node_uid"] == self.members[selected]["node_uid"],
-                Failure::Readiness,
-            )?;
-            self.next_step += 1;
-            let final_round = self.membership_round(&servers, installed, true).await?;
-            require(
-                self.round_members(&under_writer)? == self.round_members(&final_round)?,
-                Failure::Readiness,
-            )?;
-            return self.settle(&order).await;
-        }
-        self.consume().await?;
-        for resource in &pair {
-            let index = self
-                .members
-                .iter()
-                .position(|m| m["machine"] == resource["machine"])
-                .ok_or(Failure::Integrity)?;
-            let result = self
-                .inspect_step(index, "resource", Value::Null, resource.clone())
-                .await?;
-            require(
-                result["status"] == "ok"
-                    && result["data"]["resource"]["resource"] == *resource
-                    && result["data"]["resource"]["identity"].is_array()
-                    && result["data"]["resource"]["inactive"] == true,
-                Failure::Ownership,
-            )?;
-        }
-        let (recipe, kind, sequence) = self.join_recipe(selected, false)?;
-        require(kind == "join", Failure::Integrity)?;
-        let payload = |identity: Value, membership: Value| {
-            json!({"recipe_kind":"join","recipe":recipe.clone(),
-            "identity":identity,"membership":membership,"removed":null})
+                .ok_or(Failure::Integrity)?
+                .to_owned(),
+            node_ip: node_ip(context, member)?,
+            server_ips: servers.clone(),
+            version: context.selected.declaration.version.clone(),
+            cluster: owner["cluster"].clone(),
         };
-        let id = self.next_step;
-        self.lifecycle_dispatch(
-            id,
-            selected,
-            "activate-join",
-            payload(Value::Null, Value::Null),
-            self.join_references(sequence, &under_writer),
-            true,
-        )
-        .await?;
-        self.next_step += 1;
-        self.pre_start_render(selected).await?;
-        let before_start = self.membership_round(&servers, installed, false).await?;
-        require(
-            self.round_members(&before_start)? == self.round_members(&under_writer)?,
-            Failure::Readiness,
-        )?;
-        let id = self.next_step;
-        self.lifecycle_dispatch(
-            id,
-            selected,
-            "start-join",
-            payload(Value::Null, Value::Null),
-            self.join_references(sequence, &before_start),
-            true,
-        )
-        .await?;
-        self.next_step += 1;
-        let id = self.next_step;
-        let observed = self
-            .lifecycle_dispatch(
-                id,
-                selected,
-                "observe-join",
-                payload(Value::Null, Value::Null),
-                vec![json!(sequence)],
-                false,
-            )
-            .await?;
-        let identity = observed.result["identity"].clone();
-        let installation = observed.observation.ok_or(Failure::Readiness)?;
-        require(
-            observed.result["installation"]["class"] == "started"
-                && !identity.is_null()
-                && observed.result["membership"]["healthy"] == true,
-            Failure::Readiness,
-        )?;
-        self.next_step += 1;
-        let after_start = self.membership_round(&servers, installed + 1, true).await?;
-        let final_round = self.membership_round(&servers, installed + 1, true).await?;
-        let prior = self.round_members(&under_writer)?;
-        let after = self.round_members(&after_start)?;
-        require(
-            self.round_members(&final_round)? == after
-                && prior
-                    .as_array()
-                    .ok_or(Failure::Integrity)?
-                    .iter()
-                    .all(|member| after.as_array().is_some_and(|items| items.contains(member))),
-            Failure::Readiness,
-        )?;
-        let selected_membership = self
-            .local
-            .snapshot()?
-            .observations
-            .iter()
-            .rev()
-            .find(|o| {
-                o["event"]["type"] == "server-membership"
-                    && o["event"]["member"] == self.members[selected]
+        let (records, access) = (&observer.records, observer.access);
+        let (step, view) = op
+            .procedure(context, member, "observe-membership", async |host| {
+                loop {
+                    let view =
+                        host_membership::observe_membership(host, records, access, &input).await?;
+                    let settled = view.as_ref().is_some_and(|v| {
+                        v["healthy"] == true
+                            && v["members"].as_array().is_some_and(|m| {
+                                m.len() == voters.len() && m.iter().all(|e| e["learner"] == false)
+                            })
+                    });
+                    let next = tokio::time::Instant::now() + RAW_POLL;
+                    if settled || next >= host.deadline() {
+                        return Ok(view);
+                    }
+                    tokio::time::sleep_until(next).await;
+                }
             })
-            .ok_or(Failure::Integrity)?["event"]["membership"]
-            .clone();
-        require(
-            selected_membership["node_uid"] == identity["node_uid"],
-            Failure::Ownership,
-        )?;
-        let id = self.next_step;
-        let mut references = self.join_references(sequence, &final_round);
-        references.push(json!(installation));
-        references.sort_by_key(|v| v.as_u64());
-        let published = self
-            .lifecycle_dispatch(
-                id,
-                selected,
-                "publish-member",
-                payload(identity.clone(), selected_membership),
-                references,
-                true,
-            )
             .await?;
-        let step = self
-            .local
-            .snapshot()?
-            .steps
-            .iter()
-            .find(|step| step["step"] == id)
-            .ok_or(Failure::Integrity)?
-            .clone();
-        self.append(
-            &step,
-            json!({"type":"identity","member":self.members[selected],
-                "cluster":identity["cluster"],"resources":[],
-                "readiness":published.result["readiness"]}),
-            true,
-            Value::Null,
-        )
+        let event = json!({"type":"server-membership","member":member,
+            "membership":view.clone().unwrap_or(Value::Null)});
+        op.observe(&step, member, event).await?;
+        sequences.push(last_sequence(op)?);
+        views.push(view.ok_or(Failure::Readiness)?);
+    }
+    let peers = voters
+        .iter()
+        .map(|m| Ok(format!("https://{}:2380", node_ip(context, m)?)))
+        .collect::<Result<Vec<_>>>()?;
+    admit_views(&views, &peers)?;
+    Ok(sequences)
+}
+
+async fn managed<H: crate::k3s::host::Host>(
+    host: &mut H,
+    records: &Records,
+    endpoint: &str,
+) -> std::result::Result<host_access::Kubeconfig, crate::k3s::host::status::HostFailure> {
+    host_access::read_raw(host, records)
+        .await?
+        .render_managed(endpoint)
+}
+
+fn prefix_observers(
+    context: &Context<'_>,
+    owner: &Value,
+    history: &[Snapshot],
+    servers: &[Value],
+) -> Result<Vec<Observer>> {
+    servers
+        .iter()
+        .map(|m| {
+            Ok(Observer {
+                member: m.clone(),
+                records: published_records(context, owner, history, m)?,
+                access: host_membership::Access::Managed,
+            })
+        })
+        .collect()
+}
+
+async fn refresh_source(
+    context: &Context<'_>,
+    op: &mut Recorder<'_>,
+    source: &Value,
+    records: &Records,
+    endpoint: &str,
+) -> Result<()> {
+    let node = source["member"]
+        .as_str()
+        .ok_or(Failure::Integrity)?
+        .to_owned();
+    op.procedure(context, source, "refresh-access", async |host| {
+        let rendered = managed(host, records, endpoint).await?;
+        host_server::refresh_access(host, records, &rendered, &node).await
+    })
+    .await
+    .map(drop)
+}
+
+async fn supply_join(
+    context: &Context<'_>,
+    op: &mut Recorder<'_>,
+    source: (&Value, &Records),
+    selected: (&Value, &Records),
+) -> Result<()> {
+    let (source, source_records) = source;
+    let (_, material) = op
+        .procedure(context, source, "read-server-join", async |host| {
+            tokens::read_server_join(host, source_records).await
+        })
         .await?;
-        self.next_step += 1;
-        let snapshot = self.local.snapshot()?;
-        let mut owner = server::published_owner(&snapshot.owner, selected, &identity)?;
-        owner["resources"]
-            .as_array_mut()
-            .ok_or(Failure::Integrity)?
-            .extend(pair);
-        let operation = snapshot.request["operation"]
+    let (member, records) = selected;
+    let mut material = Some(material);
+    op.procedure(context, member, "supply-server-join", async |host| {
+        let material = material.take().ok_or_else(|| {
+            crate::k3s::host::status::HostFailure::interrupted(
+                crate::k3s::host::status::FailureClass::Credential,
+            )
+        })?;
+        tokens::supply_server_join(host, records, material).await
+    })
+    .await
+    .map(drop)
+}
+
+struct ServerSelection {
+    owner: Value,
+    history: Vec<Snapshot>,
+    members: Vec<Value>,
+    servers: Vec<Value>,
+    index: usize,
+    repeat: bool,
+}
+
+async fn select_server(
+    context: &Context<'_>,
+    local: &mut Local,
+    destination: &str,
+) -> Result<ServerSelection> {
+    let (history, _) = local.work(|store| store.agent_context()).await?;
+    let owner = Recorder::owner(local).await?.ok_or(Failure::Readiness)?;
+    let members = owned_members(context, &owner)?;
+    let servers: Vec<Value> = members
+        .iter()
+        .filter(|m| m["role"] == "server")
+        .cloned()
+        .collect();
+    let refs: Vec<&Value> = servers.iter().collect();
+    let repeat = join_selection(&refs, destination)?;
+    let index = servers
+        .iter()
+        .position(|m| m["machine"] == destination)
+        .ok_or(Failure::Configuration)?;
+    Ok(ServerSelection {
+        owner,
+        history,
+        members,
+        servers,
+        index,
+        repeat,
+    })
+}
+
+pub(super) async fn server_join(
+    project: &broil_config::LoadedProject,
+    policy: super::super::Policy,
+    target: &str,
+    destination: &str,
+    prepare_only: bool,
+) -> super::ExecutionResult<Snapshot> {
+    let context = Context::new(project, policy, target)?;
+    let mut local = Local::open(&context)?;
+    let result = async {
+        let selection = select_server(&context, &mut local, destination).await?;
+        require(!(prepare_only && selection.repeat), Failure::Configuration)?;
+        let member_name = selection.servers[selection.index]["member"]
             .as_str()
             .ok_or(Failure::Integrity)?
             .to_owned();
-        self.local
-            .work(move |store| store.replace_owner(owner, &operation))
-            .await?;
-        self.settle(&order).await
-    }
-
-    pub(super) fn join_recipe(
-        &self,
-        index: usize,
-        absent: bool,
-    ) -> Result<(Value, &'static str, u64)> {
-        let snapshot = self.local.snapshot()?;
-        let machine = &self.members[index]["machine"];
-        let event = snapshot
-            .observations
-            .iter()
-            .find(|o| {
-                o["event"]["type"] == "server-recipe"
-                    && o["event"]["recipe"]["member"]["machine"] == *machine
-            })
-            .or_else(|| {
-                if absent {
-                    snapshot.observations.iter().find(|o| {
-                        o["event"]["type"] == "server-recipe"
-                            && o["event"]["recipe_kind"] == "initial"
-                    })
-                } else {
-                    snapshot.observations.iter().find(|o| {
-                        o["event"]["type"] == "server-join-recipe"
-                            && o["event"]["recipe"]["member"]["machine"] == *machine
-                    })
-                }
-            })
-            .ok_or(Failure::Integrity)?;
-        let kind = if event["event"]["recipe_kind"] == "initial" {
-            "initial"
-        } else {
-            "join"
+        let opening = Opening {
+            action: if prepare_only {
+                "prepare-server-inputs"
+            } else {
+                "join-server"
+            },
+            members: json!(selection.members),
+            cluster: selection.owner["cluster"].clone(),
+            resources: json!([]),
+            rerun: if prepare_only {
+                format!("k3s create {target}")
+            } else {
+                format!("k3s node join {target} {member_name}")
+            },
         };
-        Ok((
-            event["event"]["recipe"].clone(),
-            kind,
-            event["sequence"].as_u64().ok_or(Failure::Integrity)?,
-        ))
+        let owner = selection.owner.clone();
+        let mut op = Recorder::begin(&context, &mut local, &owner, opening).await?;
+        let run = Box::pin(join_steps(&context, &mut op, &selection, prepare_only)).await;
+        op.end(&run).await?;
+        run?;
+        Ok(local.snapshot()?.clone())
     }
+    .await;
+    local.complete(result, &context.clock).await
+}
 
-    fn join_references(&self, recipe: u64, round: &[Value]) -> Vec<Value> {
-        let mut references = vec![json!(recipe)];
-        references.extend_from_slice(round);
-        references
-    }
-
-    pub(super) fn round_members(&self, round: &[Value]) -> Result<Value> {
-        let sequence = round.first().ok_or(Failure::Readiness)?;
-        Ok(self
-            .local
-            .snapshot()?
-            .observations
+async fn join_steps(
+    context: &Context<'_>,
+    op: &mut Recorder<'_>,
+    selection: &ServerSelection,
+    prepare_only: bool,
+) -> Result<()> {
+    use host_server::Class;
+    let ServerSelection {
+        owner,
+        history,
+        members,
+        servers,
+        index,
+        repeat,
+    } = selection;
+    let (index, repeat) = (*index, *repeat);
+    let operation = op.operation().to_owned();
+    let attempt = op.local.snapshot()?.attempts[0]["attempt"]
+        .as_str()
+        .ok_or(Failure::Integrity)?
+        .to_owned();
+    let published: Vec<Value> = servers
+        .iter()
+        .filter(|m| m["node_uid"].is_string())
+        .cloned()
+        .collect();
+    let prefix: Vec<Value> = if repeat {
+        published.clone()
+    } else {
+        servers[..index].to_vec()
+    };
+    let others: Vec<Value> = prefix
+        .iter()
+        .filter(|m| m["machine"] != servers[index]["machine"])
+        .cloned()
+        .collect();
+    let (events, installed) = server_recipes(history, &prefix, members, &operation, &attempt)?;
+    let selected = servers[index].clone();
+    let recipe = if repeat {
+        let event = events
             .iter()
-            .find(|o| o["sequence"] == *sequence && o["event"]["type"] == "server-membership")
-            .ok_or(Failure::Integrity)?["event"]["membership"]["members"]
-            .clone())
-    }
-
-    async fn join_deselect(
-        &mut self,
-        index: usize,
-        tag: &str,
-        recipe: Value,
-        kind: &str,
-        sequence: u64,
-    ) -> Result<()> {
-        let payload = json!({"recipe_kind":kind,"recipe":recipe,"identity":null,"membership":null,"removed":null});
-        let step = self.intended(
-            index,
-            &format!("lifecycle:{tag}"),
-            &payload,
-            vec![json!(sequence)],
+            .find(|e| e["recipe"]["member"]["machine"] == selected["machine"])
+            .ok_or(Failure::Ownership)?;
+        require(event["recipe_kind"] == "join", Failure::Ownership)?;
+        let (creation, _) = installed_recipe(history, &servers[0])?;
+        let declared = fresh_join_recipe(
+            context, owner, &creation, members, &selected, &installed, &operation, &attempt,
         )?;
-        let stored = step.clone();
-        self.local.work(move |store| store.step(stored)).await?;
-        self.append(
+        require(
+            recipe_identity(&declared)? == recipe_identity(&event["recipe"])?,
+            Failure::Ownership,
+        )?;
+        event["recipe"].clone()
+    } else {
+        let (creation, kind) = installed_recipe(history, &servers[0])?;
+        require(kind == "initial", Failure::Ownership)?;
+        let recipe = fresh_join_recipe(
+            context, owner, &creation, members, &selected, &installed, &operation, &attempt,
+        )?;
+        if let Ok((earlier, _)) = earlier_join(history, &selected) {
+            require(
+                recipe_identity(&earlier)? == recipe_identity(&recipe)?,
+                Failure::Ownership,
+            )?;
+        }
+        recipe
+    };
+    for event in &events {
+        op.event(event.clone()).await?;
+    }
+    op.event(json!({"type":"server-join-recipe","recipe":recipe}))
+        .await?;
+    let installation_of = |m: &Value| -> Result<host_server::Installation> {
+        installation(&installed_recipe(history, m)?.0, Role::Server)
+    };
+    for member in &others {
+        let records = published_records(context, owner, history, member)?;
+        let expected = installation_of(member)?;
+        let (step, found) = op
+            .procedure(context, member, "inspect-owned-server", async |host| {
+                host_server::inspect_installation(host, &records, &expected).await
+            })
+            .await?;
+        op.observe(
             &step,
-            json!({"type":"dispatch","transport":undispatched_transport(),
-            "outcome":"succeeded","failure":null}),
-            false,
-            Value::Null,
+            member,
+            installation_event(
+                member,
+                class_name(found.class),
+                publication_name(found.publication),
+                readiness_of(None),
+                None,
+            ),
         )
         .await?;
-        self.next_step += 1;
-        Ok(())
+        require(found.class == Class::Owned, Failure::Ownership)?;
     }
-
-    pub(super) async fn membership_round(
-        &mut self,
-        servers: &[usize],
-        installed: usize,
-        _added: bool,
-    ) -> Result<Vec<Value>> {
-        let mut evidence = Vec::new();
-        let mut views = Vec::new();
-        for (position, &index) in servers.iter().enumerate() {
-            let (recipe, kind, sequence) = self.join_recipe(index, position >= installed)?;
-            if position >= installed {
-                self.join_deselect(index, "observe-membership", recipe, kind, sequence)
-                    .await?;
-                continue;
-            }
-            let payload = json!({"recipe_kind":kind,"recipe":recipe,"identity":null,"membership":null,"removed":null});
-            let id = self.next_step;
-            let result = self
-                .lifecycle_dispatch(
-                    id,
-                    index,
-                    "observe-membership",
-                    payload,
-                    vec![json!(sequence)],
-                    false,
-                )
-                .await?;
-            let view = result.result["membership"].clone();
-            require(
-                !view.is_null()
-                    && view["healthy"] == true
-                    && view["observer"] == self.members[index]["machine"]
-                    && view["cluster"] == self.local.snapshot()?.request["cluster"]
-                    && (self.members[index]["node_uid"].is_null()
-                        || view["node_uid"] == self.members[index]["node_uid"]),
-                Failure::Readiness,
-            )?;
-            let event = self
-                .local
-                .snapshot()?
-                .observations
-                .iter()
-                .rev()
-                .find(|o| o["step"] == id && o["event"]["type"] == "server-membership")
-                .ok_or(Failure::Integrity)?;
-            evidence.push(event["sequence"].clone());
-            views.push(view);
-            self.next_step += 1;
-        }
-        let expected_peers: Vec<String> = servers
-            .iter()
-            .take(installed)
-            .map(|&index| {
-                let machine = self.members[index]["machine"].as_str().unwrap_or("");
-                self.context
-                    .selected
-                    .declaration
-                    .members
+    let target = installation(&recipe, Role::Server)?;
+    let identity = recorded_identity(history, &selected);
+    let unpublished = {
+        let mut m = selected.clone();
+        m["node_uid"] = Value::Null;
+        m
+    };
+    let records = host_records(context, owner, &unpublished, None);
+    let (step, found) = op
+        .procedure(context, &selected, "inspect-join", async |host| {
+            host_server::inspect_installation(host, &records, &target).await
+        })
+        .await?;
+    op.observe(
+        &step,
+        &selected,
+        installation_event(
+            &selected,
+            class_name(found.class),
+            publication_name(found.publication),
+            readiness_of(None),
+            None,
+        ),
+    )
+    .await?;
+    let mut class = found.class;
+    require(class != Class::Foreign, Failure::Ownership)?;
+    require(!repeat || class == Class::Owned, Failure::Ownership)?;
+    let observers = prefix_observers(context, owner, history, &others)?;
+    if !repeat && matches!(class, Class::Absent | Class::Activating | Class::Activated) {
+        membership_round(context, op, owner, &observers, &others).await?;
+    }
+    let source = &servers[0];
+    let source_records = published_records(context, owner, history, source)?;
+    let endpoint = recipe["api_endpoint"]
+        .as_str()
+        .ok_or(Failure::Integrity)?
+        .to_owned();
+    if matches!(class, Class::Absent | Class::Activating) {
+        refresh_source(context, op, source, &source_records, &endpoint).await?;
+        supply_join(
+            context,
+            op,
+            (source, &source_records),
+            (&selected, &records),
+        )
+        .await?;
+    }
+    if prepare_only {
+        return Ok(());
+    }
+    if matches!(class, Class::Absent | Class::Activating) {
+        op.procedure(context, &selected, "activate-join", async |host| {
+            host_server::activate(host, &records, &target).await
+        })
+        .await?;
+        class = Class::Activated;
+    }
+    if class == Class::Activated {
+        membership_round(context, op, owner, &observers, &others).await?;
+        op.procedure(context, &selected, "start-join", async |host| {
+            let budget = host
+                .deadline()
+                .saturating_duration_since(tokio::time::Instant::now());
+            host_server::start(host, &records, &target, budget).await
+        })
+        .await?;
+    }
+    let selected_records = match &identity {
+        Some(identity) => host_records(context, owner, &selected, Some(identity)),
+        None => records.clone(),
+    };
+    let (step, observed) = op
+        .procedure(context, &selected, "observe-join", async |host| {
+            let raw = loop {
+                match host_access::read_raw(host, &selected_records).await {
+                    Ok(raw) => break raw,
+                    Err(failure)
+                        if failure.failure == crate::k3s::host::status::FailureClass::Readiness
+                            && tokio::time::Instant::now() + RAW_POLL < host.deadline() =>
+                    {
+                        tokio::time::sleep(RAW_POLL).await;
+                    }
+                    Err(failure) => return Err(failure),
+                }
+            };
+            let budget = host
+                .deadline()
+                .saturating_duration_since(tokio::time::Instant::now());
+            host_server::observe(host, &selected_records, &target, &raw, budget).await
+        })
+        .await?;
+    let observed_identity = observed
+        .identity
+        .as_ref()
+        .map(|_| observed_identity(owner, &observed))
+        .transpose()?;
+    op.observe(
+        &step,
+        &selected,
+        installation_event(
+            &selected,
+            class_name(class),
+            if repeat || class == Class::Owned {
+                "published"
+            } else {
+                "unpublished"
+            },
+            readiness_of(Some(&observed)),
+            observed_identity.as_ref(),
+        ),
+    )
+    .await?;
+    let ready = observed.readiness;
+    require(
+        ready.api == host_server::Ready::Ready
+            && ready.quorum == host_server::Ready::Ready
+            && ready.nodes == host_server::Ready::Ready,
+        Failure::Readiness,
+    )?;
+    let observed_identity = observed_identity.ok_or(Failure::Readiness)?;
+    if let Some(recorded) = &identity {
+        require(*recorded == observed_identity, Failure::Ownership)?;
+    }
+    let mut voters = prefix.clone();
+    if !repeat {
+        voters.push(selected.clone());
+    }
+    let joined = |access| -> Result<Vec<Observer>> {
+        let mut all = prefix_observers(context, owner, history, &others)?;
+        let member = selected.clone();
+        let records = if repeat {
+            selected_records.clone()
+        } else {
+            records.clone()
+        };
+        all.insert(
+            index.min(all.len()),
+            Observer {
+                member: member.clone(),
+                records,
+                access,
+            },
+        );
+        if repeat {
+            all.sort_by_key(|o| {
+                servers
                     .iter()
-                    .find(|m| m.machine == machine)
-                    .map(|m| format!("https://{}:2380", m.node_ip))
-                    .unwrap_or_default()
-            })
-            .collect();
-        admit_views(&views, &expected_peers)?;
-        Ok(evidence)
+                    .position(|s| s["machine"] == o.member["machine"])
+            });
+        }
+        Ok(all)
+    };
+    let access = if repeat {
+        host_membership::Access::Managed
+    } else {
+        host_membership::Access::Raw
+    };
+    membership_round(context, op, owner, &joined(access)?, &voters).await?;
+    if repeat {
+        return Ok(());
     }
+    membership_round(context, op, owner, &joined(access)?, &voters).await?;
+    let mut member = selected.clone();
+    member["node_uid"] = observed_identity["node_uid"].clone();
+    let published = host_records(context, owner, &member, Some(&observed_identity));
+    let node = selected["member"]
+        .as_str()
+        .ok_or(Failure::Integrity)?
+        .to_owned();
+    let (step, _) = op
+        .procedure(context, &selected, "publish-member", async |host| {
+            let rendered = managed(host, &records, &endpoint).await?;
+            host_server::publish_identity(host, &records, &published, Some(&rendered), &node).await
+        })
+        .await?;
+    op.observe(
+        &step,
+        &member,
+        installation_event(
+            &member,
+            "owned",
+            "published",
+            readiness_of(Some(&observed)),
+            Some(&observed_identity),
+        ),
+    )
+    .await?;
+    let mut readiness = readiness_of(Some(&observed));
+    readiness["publication"] = json!("ready");
+    op.observe(
+        &step,
+        &selected,
+        json!({"type":"identity","member":selected,
+        "cluster":owner["cluster"],"resources":[],"readiness":readiness}),
+    )
+    .await?;
+    let position = members
+        .iter()
+        .position(|m| m["machine"] == selected["machine"])
+        .ok_or(Failure::Integrity)?;
+    let next = owner_with_uid(owner, position, &observed_identity["node_uid"])?;
+    op.local
+        .work(move |store| store.replace_owner(next, &operation))
+        .await
+}
+
+fn earlier_join(history: &[Snapshot], member: &Value) -> Result<(Value, &'static str)> {
+    history
+        .iter()
+        .flat_map(|s| {
+            s.observations
+                .iter()
+                .map(move |o| (s.request["sequence"].as_u64(), o))
+        })
+        .filter(|(_, o)| {
+            o["event"]["type"] == "server-join-recipe"
+                && o["event"]["recipe"]["member"]["machine"] == member["machine"]
+                && o["event"]["recipe"]["schema"] == 3
+        })
+        .max_by_key(|(sequence, o)| (*sequence, o["sequence"].as_u64()))
+        .map(|(_, o)| (o["event"]["recipe"].clone(), "join"))
+        .ok_or(Failure::Ownership)
 }
 

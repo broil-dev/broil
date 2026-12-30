@@ -7,7 +7,7 @@ This document is the release-carried provenance record for the modified
 
 | Item | Identity |
 | --- | --- |
-| Release version | `v0.2.0` |
+| Release version | `v0.3.0` |
 | Release identity mode | version tag |
 | Release artifact scope | independent source tree |
 | Vendored package path | `crates/vendor/russh-0.62.5/` |

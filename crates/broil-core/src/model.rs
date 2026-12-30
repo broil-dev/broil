@@ -31,40 +31,67 @@ impl Default for ConfigValue {
 /// The validated Broil config.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BroilConfig {
-    pub tools: crate::images::ToolsDefinition,
-    pub images: BTreeMap<String, crate::images::ImageDefinition>,
-    pub builders: BTreeMap<String, crate::images::BuilderDefinition>,
-    pub registries: BTreeMap<String, crate::images::RegistryDefinition>,
-    pub aliases: BTreeMap<String, AliasNode>,
+    pub local_images: crate::images::LocalImagesDefinition,
     pub scripts: BTreeMap<String, String>,
     pub env_vars: BTreeMap<String, String>,
     pub environments: BTreeMap<String, EnvironmentConfig>,
     pub remote: RemoteConfig,
     pub secrets: crate::secrets::SecretsConfig,
     pub normalized: ConfigValue,
+    /// Derived facts of `$extends` origins, computed by the loader. They are not
+    /// config: `normalized` and `get cfg` never contain them.
+    pub origins: Origins,
+}
+
+/// The declarations that an environment shares with its origin environment
+/// through `$extends`, each keyed by `(environment,
+/// name)` and holding the origin environment, which is never the key's own.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Origins {
+    /// Shared machines: an inherited machine with an equal route.
+    pub machines: BTreeMap<(String, String), String>,
+    /// Environment-local jump definitions inherited unchanged from another
+    /// environment's `remote.jump_hosts`.
+    pub jumps: BTreeMap<(String, String), String>,
+    /// Shared K3s targets: an inherited target on shared machines.
+    pub targets: BTreeMap<(String, String), String>,
+}
+
+impl Origins {
+    fn origin<'a>(
+        map: &'a BTreeMap<(String, String), String>,
+        environment: &'a str,
+        name: &str,
+    ) -> &'a str {
+        map.get(&(environment.to_owned(), name.to_owned()))
+            .map_or(environment, String::as_str)
+    }
+
+    /// The origin environment of `environment`'s machine `name`: its own
+    /// environment unless the machine is shared.
+    pub fn machine<'a>(&'a self, environment: &'a str, name: &str) -> &'a str {
+        Self::origin(&self.machines, environment, name)
+    }
+
+    /// The environment whose name an environment-local jump's trust alias
+    /// includes.
+    pub fn jump<'a>(&'a self, environment: &'a str, name: &str) -> &'a str {
+        Self::origin(&self.jumps, environment, name)
+    }
+
+    /// The origin environment of `environment`'s target `name`: its own
+    /// environment unless the target is shared.
+    pub fn target<'a>(&'a self, environment: &'a str, name: &str) -> &'a str {
+        Self::origin(&self.targets, environment, name)
+    }
 }
 
 /// One validated `environments.<name>` mapping.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EnvironmentConfig {
     pub k3s: BTreeMap<String, crate::k3s::Target>,
-    pub applications: BTreeMap<String, crate::applications::Application>,
-    pub tools: crate::images::ToolsDefinition,
-    pub images: BTreeMap<String, crate::images::ImageDefinition>,
-    pub builders: BTreeMap<String, crate::images::BuilderDefinition>,
-    pub registries: BTreeMap<String, crate::images::RegistryDefinition>,
-    pub aliases: BTreeMap<String, AliasNode>,
     pub scripts: BTreeMap<String, String>,
     pub env_vars: BTreeMap<String, String>,
     pub remote: EnvironmentRemoteConfig,
     pub secrets: crate::secrets::SecretsConfig,
-}
-
-/// One entry in a validated alias map.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AliasNode {
-    /// An alias leaf: the raw command body plus its validated tokens.
-    Leaf { raw: String, tokens: Vec<String> },
-    /// A non-empty alias group.
-    Group(BTreeMap<String, AliasNode>),
 }

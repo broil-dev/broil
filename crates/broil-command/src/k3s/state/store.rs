@@ -17,35 +17,6 @@ use std::{
     },
 };
 
-pub(super) fn bound_class(family: &str) -> &'static str {
-    if matches!(
-        family,
-        "issuer"
-            | "certificate"
-            | "registry-storage"
-            | "registry-service"
-            | "registry-endpoint"
-            | "registry-auth"
-            | "registry-token"
-            | "registry-replication"
-    ) {
-        "owned"
-    } else {
-        "owned-ready"
-    }
-}
-
-pub(super) fn planned_shape(family: &str, owner: &Value) -> (&'static str, Value) {
-    let acting = || super::acting_server(owner).map_or(Value::Null, |m| m["machine"].clone());
-    if family == "issuer" {
-        ("issuer", acting())
-    } else if family == "registry-auth" {
-        ("registry-auth", acting())
-    } else {
-        ("service", Value::Null)
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Publication {
     NotPublished,
@@ -134,16 +105,13 @@ enum Action {
     AgentContext,
     WaveBoundary(Box<Value>),
     WaveGate(Box<Value>),
-    Lock(String),
     Create {
         owner: Box<Value>,
         request: Box<Value>,
         attempt: Box<Value>,
     },
-    Attempt(Box<Value>),
     Step(Box<Value>),
     Append(Box<Value>),
-    PlanNetwork(Box<Value>, &'static str),
     ReplaceOwner {
         owner: Box<Value>,
         operation: String,
@@ -152,33 +120,16 @@ enum Action {
     Sequence,
     Release,
     History,
-    Load(Vec<String>),
-    Requests(Vec<String>),
-    Intent(Box<Value>),
-    RemoveIntent,
-    Trash {
-        candidates: Vec<String>,
-        batch: Vec<String>,
-    },
-    Checkpoint {
-        before: String,
-        after: Box<Value>,
-    },
 }
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct HistoryRead {
     pub(super) owner: Option<Value>,
     pub(super) summaries: Vec<Value>,
-    pub(super) attempts: std::collections::BTreeMap<String, Vec<String>>,
-    pub(super) waves: Vec<Value>,
-    pub(super) checkpoint: Option<Value>,
-    pub(super) intent: Option<Value>,
-    intent_identity: Option<(u64, u64)>,
+    pub(super) waves: Vec<WaveRecord>,
 }
 
 const OPERATION_CAP: usize = crate::k3s::history::CAP as usize;
-const OPERATION_RESERVE: usize = crate::k3s::history::RESERVE as usize;
 
 struct Held {
     target: File,
@@ -186,6 +137,41 @@ struct Held {
     lock: File,
     lock_identity: (u64, u64),
     exclusive: bool,
+}
+
+static LENT: std::sync::Mutex<Vec<(String, File)>> = std::sync::Mutex::new(Vec::new());
+
+pub(super) struct Lent(String);
+
+impl Lent {
+    pub(super) fn lend(scope: &Value, lock: &File) -> Result<Self> {
+        let hash = scope["hash"].as_str().ok_or(Failure::Integrity)?.to_owned();
+        let lock = lock.try_clone().map_err(|_| Failure::Storage)?;
+        let mut slots = LENT.lock().map_err(|_| Failure::Integrity)?;
+        require(slots.iter().all(|(h, _)| *h != hash), Failure::Busy)?;
+        slots.push((hash.clone(), lock));
+        Ok(Self(hash))
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let mut slots = LENT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots.retain(|(hash, _)| *hash != self.0);
+    }
+}
+
+fn lent(scope: &Value) -> Result<Option<File>> {
+    let slots = LENT.lock().map_err(|_| Failure::Integrity)?;
+    match slots
+        .iter()
+        .find(|(hash, _)| scope["hash"] == hash.as_str())
+    {
+        Some((_, lock)) => Ok(Some(lock.try_clone().map_err(|_| Failure::Storage)?)),
+        None => Ok(None),
+    }
 }
 
 struct Work {
@@ -203,10 +189,6 @@ struct Work {
     receipts: Option<super::converge::Receipts>,
     sequence: u64,
     history: HistoryRead,
-    hashes: Vec<String>,
-    pruning: bool,
-    reserve: bool,
-
 }
 
 pub struct Store {
@@ -271,10 +253,6 @@ impl Store {
                 receipts: super::converge::Receipts::current(),
                 sequence: 1,
                 history: HistoryRead::default(),
-                hashes: Vec::new(),
-                pruning: false,
-                reserve: false,
-
             }),
             permit,
             clock: Clock::new(timeout_ms)?,
@@ -340,7 +318,7 @@ impl Store {
         let bound = Clock::new(30_000)?;
         self.clock.end = end.min(bound.end).min(self.work_end.unwrap_or(end));
         let candidate = match &work.action {
-            Action::Create { attempt, .. } | Action::Attempt(attempt) => Some((**attempt).clone()),
+            Action::Create { attempt, .. } => Some((**attempt).clone()),
             Action::Append(event) if event["attempt"].is_string() => Some((**event).clone()),
             _ => None,
         };
@@ -398,15 +376,13 @@ impl Store {
         if let Some(failure) = result.as_ref().err().or_else(|| release.as_ref().err()) {
             return Err(super::ExecutionFailure {
                 failure: *failure,
-                completion_unknown: self.work.is_none()
-                    || self.publication() == Publication::PossiblyPublished,
-                cleanup_unknown: release.is_err(),
                 snapshot: self
                     .work
                     .as_ref()
                     .filter(|w| w.snapshots.len() == 1)
                     .map(|w| Box::new(w.snapshots[0].clone())),
                 detail: None,
+                subject: None,
             });
         }
         Ok(self.work.as_ref().ok_or(Failure::Busy)?.snapshots.clone())
@@ -447,9 +423,6 @@ impl Store {
             attempt: Box::new(attempt),
         })
     }
-    pub(super) fn attempt(&mut self, attempt: Value) -> Result<()> {
-        self.act(Action::Attempt(Box::new(attempt)))
-    }
     pub(super) fn step(&mut self, step: Value) -> Result<()> {
         self.act(Action::Step(Box::new(step)))
     }
@@ -463,46 +436,6 @@ impl Store {
             operation: operation.to_owned(),
         })
     }
-    pub(super) fn plan_network(&mut self, owner: Value) -> Result<()> {
-        self.act(Action::PlanNetwork(Box::new(owner), "network"))
-    }
-    pub(super) fn plan_ingress(&mut self, owner: Value) -> Result<()> {
-        self.act(Action::PlanNetwork(Box::new(owner), "ingress"))
-    }
-    pub(super) fn plan_cert_manager(&mut self, owner: Value) -> Result<()> {
-        self.act(Action::PlanNetwork(Box::new(owner), "cert-manager"))
-    }
-    pub(super) fn plan_issuer(&mut self, owner: Value) -> Result<()> {
-        self.act(Action::PlanNetwork(Box::new(owner), "issuer"))
-    }
-    pub(super) fn plan_certificate(&mut self, owner: Value) -> Result<()> {
-        self.act(Action::PlanNetwork(Box::new(owner), "certificate"))
-    }
-    pub(super) fn plan_registry_storage(&mut self, owner: Value) -> Result<()> {
-        self.act(Action::PlanNetwork(Box::new(owner), "registry-storage"))
-    }
-    pub(super) fn plan_registry_service(&mut self, owner: Value) -> Result<()> {
-        self.act(Action::PlanNetwork(Box::new(owner), "registry-service"))
-    }
-    pub(super) fn plan_registry_endpoint(&mut self, owner: Value) -> Result<()> {
-        self.act(Action::PlanNetwork(Box::new(owner), "registry-endpoint"))
-    }
-    pub(super) fn plan_registry_auth(&mut self, owner: Value) -> Result<()> {
-        self.act(Action::PlanNetwork(Box::new(owner), "registry-auth"))
-    }
-    pub(super) fn plan_registry_token(&mut self, owner: Value) -> Result<()> {
-        self.act(Action::PlanNetwork(Box::new(owner), "registry-token"))
-    }
-    pub(super) fn plan_registry_replication(&mut self, owner: Value) -> Result<()> {
-        self.act(Action::PlanNetwork(Box::new(owner), "registry-replication"))
-    }
-    pub(super) fn verify(&mut self) -> Result<()> {
-        self.act(Action::Verify)
-    }
-    pub(super) fn lock(&mut self, operation: &str) -> Result<()> {
-        require(operation_id(operation), Failure::Configuration)?;
-        self.act(Action::Lock(operation.to_owned()))
-    }
     pub(super) fn snapshot(&self) -> Result<&Snapshot> {
         let work = self.work.as_ref().ok_or(Failure::Busy)?;
         require(work.snapshots.len() == 1, Failure::Integrity)?;
@@ -513,47 +446,9 @@ impl Store {
         Ok(self.work.as_ref().ok_or(Failure::Busy)?.owner.clone())
     }
 
-    pub(super) fn pruning(&mut self) -> Result<()> {
-        self.work.as_mut().ok_or(Failure::Busy)?.pruning = true;
-        Ok(())
-    }
-
     pub(super) fn history_records(&mut self) -> Result<HistoryRead> {
         self.act(Action::History)?;
         Ok(self.work.as_ref().ok_or(Failure::Busy)?.history.clone())
-    }
-
-    pub(super) fn complete_records(&mut self, operations: Vec<String>) -> Result<Vec<Snapshot>> {
-        self.act(Action::Load(operations))?;
-        Ok(self.work.as_ref().ok_or(Failure::Busy)?.snapshots.clone())
-    }
-
-    pub(super) fn request_hashes(&mut self, operations: Vec<String>) -> Result<Vec<String>> {
-        self.act(Action::Requests(operations))?;
-        Ok(self.work.as_ref().ok_or(Failure::Busy)?.hashes.clone())
-    }
-
-    pub(super) fn publish_intent(&mut self, intent: Value) -> Result<()> {
-        self.act(Action::Intent(Box::new(intent)))
-    }
-
-    pub(super) fn remove_intent(&mut self) -> Result<()> {
-        self.act(Action::RemoveIntent)
-    }
-
-    pub(super) fn trash_operations(
-        &mut self,
-        candidates: Vec<String>,
-        batch: Vec<String>,
-    ) -> Result<()> {
-        self.act(Action::Trash { candidates, batch })
-    }
-
-    pub(super) fn checkpoint(&mut self, before: String, after: Value) -> Result<()> {
-        self.act(Action::Checkpoint {
-            before,
-            after: Box::new(after),
-        })
     }
 }
 
@@ -576,33 +471,10 @@ fn unknown_run_event(snapshot: &super::Snapshot, event: &Value) -> Result<()> {
                 .observations
                 .iter()
                 .any(|o| o["step"].is_null() && o["event"]["type"] == "failure")
-            && projection["outcome"] == "unknown"
+            && projection["outcome"] == "interrupted"
             && projection["failure"].is_null(),
         Failure::Integrity,
     )
-}
-
-fn remove_tree(parent: &File, name: &str, active: &Active) -> Result<()> {
-    active.check()?;
-    let stat =
-        active.sys(|| rustix::fs::statat(parent, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW))?;
-    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory {
-        active.sys(|| rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::empty()))?;
-        return Ok(());
-    }
-    let directory = File::from(active.sys(|| {
-        rustix::fs::openat(
-            parent,
-            name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-    })?);
-    for entry in names(&directory, 1_048_576, active)? {
-        remove_tree(&directory, &entry, active)?;
-    }
-    active.sys(|| rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::REMOVEDIR))?;
-    Ok(())
 }
 
 fn child(parent: &File, name: &str, create: bool, active: &Active) -> Result<Option<File>> {
@@ -668,16 +540,13 @@ fn publish(
     schema::validate(&bytes, kind, limit)?;
     bytes.push(b'\n');
     require(bytes.len() <= limit, Failure::Bound)?;
-
     let temporary = format!(".tmp-{}", sudo_nonce().map_err(|_| Failure::Storage)?);
     let prepared = io::prepare(directory, temporary, &bytes, active)?;
     active.check()?;
     publication.store(1, Ordering::Release);
     io::publish(directory, prepared, name, None, active)?;
-
     io::sync_parent(directory, active)?;
     publication.store(2, Ordering::Release);
-
     Ok(())
 }
 
@@ -712,7 +581,11 @@ impl Work {
         };
         let target_identity = io::identity(&target, active)?;
         let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let lock = if create {
+        let lent = lent(&self.scope)?;
+        let leased = lent.is_some();
+        let lock = if let Some(lock) = lent {
+            lock
+        } else if create {
             active.check()?;
             let opened = rustix::fs::openat(
                 &target,
@@ -747,15 +620,17 @@ impl Work {
             Failure::Integrity,
         )?;
         active.check()?;
-        rustix::fs::flock(
-            &lock,
-            if exclusive {
-                FlockOperation::NonBlockingLockExclusive
-            } else {
-                FlockOperation::NonBlockingLockShared
-            },
-        )
-        .map_err(|_| Failure::Busy)?;
+        if !leased {
+            rustix::fs::flock(
+                &lock,
+                if exclusive {
+                    FlockOperation::NonBlockingLockExclusive
+                } else {
+                    FlockOperation::NonBlockingLockShared
+                },
+            )
+            .map_err(|_| Failure::Busy)?;
+        }
         active.check()?;
         let lock_identity = io::identity(&lock, active)?;
         self.held = Some(Held {
@@ -763,7 +638,7 @@ impl Work {
             target_identity,
             lock,
             lock_identity,
-            exclusive,
+            exclusive: exclusive || leased,
         });
         self.revalidate(active)?;
         Ok(true)
@@ -786,6 +661,11 @@ impl Work {
         Ok(())
     }
 
+    fn uncreated(&self, active: &Active) -> Result<bool> {
+        let h = self.held.as_ref().ok_or(Failure::Ownership)?;
+        Ok(names(&h.target, 5, active)? == ["mutation.lock"])
+    }
+
     fn structure(&self, active: &Active, creating: bool) -> Result<()> {
         let h = self.held.as_ref().ok_or(Failure::Ownership)?;
         let mut present = names(&h.target, 5, active)?;
@@ -798,7 +678,7 @@ impl Work {
             }),
             Failure::Integrity,
         )?;
-        if present.iter().any(|s| s == "history") && !self.pruning {
+        if present.iter().any(|s| s == "history") {
             require(
                 self.read_intent(active)?
                     .is_none_or(|(intent, _)| intent["phase"] != "local"),
@@ -868,15 +748,23 @@ impl Work {
     }
 
     fn load(&self, operation: &str, active: &Active) -> Result<Snapshot> {
+        self.load_owned(operation, self.held_owner(active)?, active)
+    }
+
+    fn held_owner(&self, active: &Active) -> Result<Value> {
         let h = self.held.as_ref().ok_or(Failure::Ownership)?;
-        let mut bytes = 0;
-        let owner = read(&h.target, "owner.json", "owner", active, &mut bytes)?
-            .ok_or(Failure::Integrity)?;
+        let owner =
+            read(&h.target, "owner.json", "owner", active, &mut 0)?.ok_or(Failure::Integrity)?;
         require(
             owner["scope"] == self.scope
                 && owner["lock_identity"] == json!([h.lock_identity.0, h.lock_identity.1]),
             Failure::Ownership,
         )?;
+        Ok(owner)
+    }
+
+    fn load_owned(&self, operation: &str, owner: Value, active: &Active) -> Result<Snapshot> {
+        let h = self.held.as_ref().ok_or(Failure::Ownership)?;
         let operations =
             child(&h.target, "operations", false, active)?.ok_or(Failure::Integrity)?;
         let directory = child(&operations, operation, false, active)?.ok_or(Failure::Readiness)?;
@@ -896,7 +784,7 @@ impl Work {
                     ],
             Failure::Integrity,
         )?;
-        bytes = 0;
+        let mut bytes = 0;
         let request = read(&directory, "request.json", "request", active, &mut bytes)?
             .ok_or(Failure::Integrity)?;
         require(
@@ -1076,22 +964,14 @@ impl Work {
                 self.revalidate(active)?;
             }
             Action::Release => {
-
                 active.check()?;
                 self.held = None;
                 active.check()?;
             }
-            Action::Lock(id) => {
-                self.acquire(false, true, active)?;
-                self.structure(active, false)?;
-                self.snapshots = vec![self.load(&id, active)?];
-                self.refresh(&id, active);
-                self.revalidate(active)?;
-            }
             Action::Inspect(operation) => {
                 self.snapshots.clear();
                 self.owner = None;
-                if !self.acquire(false, false, active)? {
+                if !self.acquire(false, false, active)? || self.uncreated(active)? {
                     return Ok(());
                 }
                 self.structure(active, false)?;
@@ -1115,8 +995,10 @@ impl Work {
                     require(operations.contains(&id), Failure::Readiness)?;
                     self.snapshots.push(self.load(&id, active)?);
                 } else {
+                    let owner = self.held_owner(active)?;
                     for id in operations {
-                        self.snapshots.push(self.load(&id, active)?);
+                        self.snapshots
+                            .push(self.load_owned(&id, owner.clone(), active)?);
                     }
                 }
                 self.revalidate(active)?;
@@ -1125,7 +1007,7 @@ impl Work {
                 self.snapshots.clear();
                 self.unlisted.clear();
                 self.owner = None;
-                if !self.acquire(false, false, active)? {
+                if !self.acquire(false, false, active)? || self.uncreated(active)? {
                     return Ok(());
                 }
                 self.structure(active, false)?;
@@ -1205,9 +1087,14 @@ impl Work {
                 let directory =
                     child(&h.target, "operations", false, active)?.ok_or(Failure::Integrity)?;
                 self.snapshots.clear();
-                for id in names(&directory, OPERATION_CAP, active)? {
-                    require(operation_id(&id), Failure::Integrity)?;
-                    self.snapshots.push(self.load(&id, active)?);
+                let operations = names(&directory, OPERATION_CAP, active)?;
+                if !operations.is_empty() {
+                    let owner = self.held_owner(active)?;
+                    for id in operations {
+                        require(operation_id(&id), Failure::Integrity)?;
+                        self.snapshots
+                            .push(self.load_owned(&id, owner.clone(), active)?);
+                    }
                 }
                 let owner = &self.snapshots.first().ok_or(Failure::Ownership)?.owner;
                 self.waves = self.load_waves(owner, active)?;
@@ -1318,13 +1205,8 @@ impl Work {
                 let operations =
                     child(&h.target, "operations", true, active)?.ok_or(Failure::Storage)?;
                 let present = names(&operations, OPERATION_CAP, active)?;
-                let limit = if self.reserve {
-                    OPERATION_CAP
-                } else {
-                    OPERATION_CAP - OPERATION_RESERVE
-                };
                 require(
-                    present.len() < limit && present.iter().all(|v| operation_id(v)),
+                    present.len() < OPERATION_CAP && present.iter().all(|v| operation_id(v)),
                     Failure::Bound,
                 )?;
                 require(
@@ -1360,38 +1242,6 @@ impl Work {
                     receipts.publication(&self.scope, &attempt, true)?;
                 }
                 self.snapshots = vec![self.load(id, active)?];
-                self.refresh(id, active);
-                self.revalidate(active)?;
-            }
-            Action::Attempt(attempt) => {
-                self.acquire(false, true, active)?;
-                self.structure(active, false)?;
-                let id = attempt["operation"].as_str().ok_or(Failure::Integrity)?;
-                let mut snapshot = self.load(id, active)?;
-                require(snapshot.attempts.len() < 128, Failure::Bound)?;
-                snapshot.attempts.push((*attempt).clone());
-                snapshot.checked(Some([
-                    snapshot.attempts.len() - 1,
-                    snapshot.steps.len(),
-                    snapshot.observations.len(),
-                ]))?;
-                let operations = child(
-                    &self.held.as_ref().ok_or(Failure::Ownership)?.target,
-                    "operations",
-                    false,
-                    active,
-                )?
-                .ok_or(Failure::Integrity)?;
-                let directory = child(&operations, id, false, active)?.ok_or(Failure::Integrity)?;
-                if let Some(receipts) = &self.receipts {
-                    receipts.publication(&self.scope, &attempt, false)?;
-                }
-                self.write_attempt(&directory, &attempt, active)?;
-                if let Some(receipts) = &self.receipts {
-                    receipts.publication(&self.scope, &attempt, true)?;
-                }
-                snapshot.attempts.sort_by_key(|a| a["steps"][0].as_u64());
-                self.snapshots = vec![snapshot];
                 self.refresh(id, active);
                 self.revalidate(active)?;
             }
@@ -1455,7 +1305,10 @@ impl Work {
                     child(&operations, &id, false, active)?.ok_or(Failure::Integrity)?;
                 let observations =
                     child(&directory, "observations", false, active)?.ok_or(Failure::Integrity)?;
-                if event["step"].is_null() && event["event"]["type"] == "failure" {
+                if event["step"].is_null()
+                    && event["event"]["type"] == "failure"
+                    && snapshot.request["schema"] != 3
+                {
                     unknown_run_event(&snapshot, &event)?;
                 }
                 snapshot.observations.push((*event).clone());
@@ -1498,14 +1351,7 @@ impl Work {
                     io::read(&h.target, "owner.json", 65536, active)?.ok_or(Failure::Integrity)?;
                 require(raw.last() == Some(&b'\n'), Failure::Integrity)?;
                 let old = schema::decode(&raw[..raw.len() - 1], "owner", 65536)?;
-                let maintained = {
-                    let snapshot = self.load(&operation, active)?;
-                    super::member::carries(&snapshot.request["action"])
-                        .then(|| super::member::replaced(&old, &owner, &snapshot))
-                };
-                let resources_admitted = if let Some(replaced) = maintained {
-                    replaced
-                } else if owner["resources"] == old["resources"] {
+                let resources_admitted = if owner["resources"] == old["resources"] {
                     true
                 } else {
                     let snapshot = self.load(&operation, active)?;
@@ -1514,94 +1360,7 @@ impl Work {
                         .as_array()
                         .ok_or(Failure::Integrity)?;
                     let successor = owner["resources"].as_array().ok_or(Failure::Integrity)?;
-                    if let Some(family) = snapshot.request["action"]
-                        .as_str()
-                        .and_then(|action| action.strip_prefix("reconcile-"))
                     {
-                        let count = super::network::family(&snapshot.request["action"]).planned;
-                        let storage = family == "registry-storage";
-                        let replication = family == "registry-replication";
-                        let prefix = if storage {
-                            "registry-volume-".to_owned()
-                        } else if replication {
-                            "registry-reader-object-".to_owned()
-                        } else {
-                            format!("{family}-object-")
-                        };
-                        let observed = if replication {
-                            "replication-observation".to_owned()
-                        } else {
-                            format!("{family}-observation")
-                        };
-                        let create = format!("lifecycle:{family}-create-object");
-                        let changed: Vec<_> = prior
-                            .iter()
-                            .zip(successor)
-                            .enumerate()
-                            .filter(|(_, (before, after))| before != after)
-                            .collect();
-                        let selected = changed.first().map(|(index, _)| *index);
-                        let identity = snapshot.observations.iter().rev().find(|observation| {
-                            observation["event"]["type"] == "identity"
-                                && observation["event"]["member"].is_null()
-                                && observation["source"]["kind"] == "controller"
-                        });
-                        changed.len() == 1
-                            && successor.len() == prior.len()
-                            && if replication {
-                                pair.iter().filter(|r| r["kind"] == "service").count() == count
-                            } else {
-                                pair.iter().filter(|r| r["kind"] != "bootstrap-assets").count() == count
-                            }
-                            && selected.is_some_and(|index| {
-                                index < prior.len()
-                                    && prior[index]["id"].as_str().is_some_and(|id| id.starts_with(&prefix))
-                            })
-                            && selected.is_some_and(|index| {
-                                let before = &prior[index];
-                                let after = &successor[index];
-                                let planned = pair.iter().find(|r| r["id"] == before["id"]);
-                                let mut expected = before.clone();
-                                expected["uid"] = after["uid"].clone();
-                                before["uid"].is_null()
-                                    && after["uid"].as_str().is_some_and(super::super::protocol::opaque)
-                                    && *after == expected
-                                    && planned == Some(before)
-                                    && identity.is_some_and(|event| {
-                                        event["event"]["cluster"] == old["cluster"]
-                                            && event["event"]["resources"] == json!([after])
-                                            && snapshot.observations.iter().any(|o| {
-                                                o["event"]["type"] == observed.as_str()
-                                                    && !o["event"][if matches!(family, "registry-storage" | "registry-service" | "registry-endpoint" | "registry-auth" | "registry-token" | "registry-replication") { "objects" } else { "services" }].is_null()
-                                                    && o["sequence"].as_u64() < event["sequence"].as_u64()
-                                                    && o["event"]["objects"].as_array().is_some_and(|objects| {
-                                                        objects.iter().any(|item| {
-                                                            item["name"] == after["name"]
-                                                                && item["namespace"] == after["namespace"]
-                                                                && item["uid"] == after["uid"]
-                                                                && item["class"] == bound_class(family)
-                                                        })
-                                                    })
-                                            })
-                                            && snapshot.steps.iter().any(|step| {
-                                                step["action"].as_str().is_some_and(|a| {
-                                                    a == create || a.strip_suffix('s') == Some(&create)
-                                                })
-                                                    && step["resource"] == *before
-                                                    && snapshot.succeeded(step)
-                                                    && snapshot.observations.iter().any(|o| {
-                                                        o["step"] == step["step"]
-                                                            && o["event"]["type"] == "receiver"
-                                                            && o["event"]["receipt"]["resource_identity"] == after["uid"]
-                                                    })
-                                            })
-                                    })
-                            })
-                            && owner["members"] == old["members"]
-                            && owner["cluster"] == old["cluster"]
-                    } else if snapshot.request["action"] == "prepare-node-registry" {
-                        super::node_registry::replaced(&old, &owner, &snapshot)
-                    } else {
                         let agent = snapshot.request["action"] == "join-agent";
                         let actions = [
                             "lifecycle:prepare-join-source",
@@ -1727,9 +1486,8 @@ impl Work {
                         && owner["owner"] == old["owner"]
                         && owner["previous_generation"] == old["generation"]
                         && owner["generation"] != old["generation"]
-                        && (maintained.is_some()
-                            || owner["fingerprints"] == old["fingerprints"]
-                                && owner["participants_sha256"] == old["participants_sha256"])
+                        && owner["fingerprints"] == old["fingerprints"]
+                        && owner["participants_sha256"] == old["participants_sha256"]
                         && resources_admitted,
                     Failure::Ownership,
                 )?;
@@ -1748,561 +1506,14 @@ impl Work {
                 self.snapshots = vec![self.load(&operation, active)?];
                 self.revalidate(active)?;
             }
-            Action::PlanNetwork(mut owner, family) => {
-                let prefix = format!("{family}-object-");
-                let count = super::network::family(&json!(format!("reconcile-{family}"))).planned;
-                self.acquire(false, true, active)?;
-                self.structure(active, false)?;
-                let h = self.held.as_ref().ok_or(Failure::Ownership)?;
-                owner["lock_identity"] = json!([h.lock_identity.0, h.lock_identity.1]);
-                let (raw, identity) =
-                    io::read(&h.target, "owner.json", 65536, active)?.ok_or(Failure::Integrity)?;
-                require(raw.last() == Some(&b'\n'), Failure::Integrity)?;
-                let old = schema::decode(&raw[..raw.len() - 1], "owner", 65536)?;
-                let prior = old["resources"].as_array().ok_or(Failure::Integrity)?;
-                let successor = owner["resources"].as_array().ok_or(Failure::Integrity)?;
-                if family == "registry-storage" {
-                    let added = &successor[prior.len().min(successor.len())..];
-                    let replicas = super::survivors(&old)?;
-                    require(
-                        owner["scope"] == old["scope"]
-                            && owner["owner"] == old["owner"]
-                            && owner["members"] == old["members"]
-                            && owner["cluster"] == old["cluster"]
-                            && !old["cluster"].is_null()
-                            && owner["fingerprints"] == old["fingerprints"]
-                            && owner["participants_sha256"] == old["participants_sha256"]
-                            && owner["previous_generation"] == old["generation"]
-                            && owner["generation"] != old["generation"]
-                            && !replicas.is_empty()
-                            && successor.len() == prior.len() + replicas.len()
-                            && successor[..prior.len()] == prior[..]
-                            && prior
-                                .iter()
-                                .filter(|r| {
-                                    r["id"]
-                                        .as_str()
-                                        .is_some_and(|v| v.starts_with("network-object-"))
-                                        && r["uid"].is_string()
-                                })
-                                .count()
-                                == 12
-                            && added.iter().zip(&replicas).all(|(r, m)| {
-                                r["kind"] == "replica"
-                                    && m["member"]
-                                        .as_str()
-                                        .is_some_and(|m| r["id"] == format!("registry-replica-{m}"))
-                                    && !prior.iter().any(|p| p["id"] == r["id"])
-                                    && r["owner"] == old["owner"]
-                                    && r["generation"].as_str().is_some_and(nonce)
-                                    && r["machine"] == m["machine"]
-                                    && r["path"].is_string()
-                                    && r["namespace"].is_null()
-                                    && r["name"].is_null()
-                                    && r["uid"].is_null()
-                            }),
-                        Failure::Ownership,
-                    )?;
-                } else if family == "registry-service" {
-                    let added = &successor[prior.len().min(successor.len())..];
-                    let bound = |prefix: &str| {
-                        prior
-                            .iter()
-                            .filter(|r| {
-                                r["id"].as_str().is_some_and(|v| v.starts_with(prefix))
-                                    && r["uid"].is_string()
-                            })
-                            .count()
-                    };
-                    require(
-                        owner["scope"] == old["scope"]
-                            && owner["owner"] == old["owner"]
-                            && owner["members"] == old["members"]
-                            && owner["cluster"] == old["cluster"]
-                            && !old["cluster"].is_null()
-                            && owner["fingerprints"] == old["fingerprints"]
-                            && owner["participants_sha256"] == old["participants_sha256"]
-                            && owner["previous_generation"] == old["generation"]
-                            && owner["generation"] != old["generation"]
-                            && successor.len() == prior.len() + count
-                            && successor[..prior.len()] == prior[..]
-                            && bound("network-object-") == 12
-                            && super::survivors(&old)?.iter().all(|m| {
-                                prior.iter().any(|r| {
-                                    m["member"]
-                                        .as_str()
-                                        .is_some_and(|m| r["id"] == format!("registry-replica-{m}"))
-                                })
-                            })
-                            && !prior
-                                .iter()
-                                .any(|r| r["id"].as_str().is_some_and(|v| v.starts_with(&prefix)))
-                            && added.iter().enumerate().all(|(n, r)| {
-                                r["kind"] == "service"
-                                    && r["id"] == format!("{prefix}{:02}", n + 1)
-                                    && r["owner"] == old["owner"]
-                                    && r["generation"].as_str().is_some_and(nonce)
-                                    && r["machine"].is_null()
-                                    && r["path"].is_null()
-                                    && r["namespace"]
-                                        == if n == 0 {
-                                            Value::Null
-                                        } else {
-                                            json!("broil-registry")
-                                        }
-                                    && r["name"] == "broil-registry"
-                                    && r["uid"].is_null()
-                            }),
-                        Failure::Ownership,
-                    )?;
-                } else if family == "registry-endpoint" {
-                    let added = &successor[prior.len().min(successor.len())..];
-                    let bound = |prefix: &str| {
-                        prior
-                            .iter()
-                            .filter(|r| {
-                                r["id"].as_str().is_some_and(|v| v.starts_with(prefix))
-                                    && r["uid"].is_string()
-                            })
-                            .count()
-                    };
-                    let places = [
-                        ("broil-registry", "broil-registry-endpoint"),
-                        ("cert-manager", "broil-registry-tls"),
-                        ("broil-registry", "broil-registry"),
-                    ];
-                    require(
-                        owner["scope"] == old["scope"]
-                            && owner["owner"] == old["owner"]
-                            && owner["members"] == old["members"]
-                            && owner["cluster"] == old["cluster"]
-                            && !old["cluster"].is_null()
-                            && owner["fingerprints"] == old["fingerprints"]
-                            && owner["participants_sha256"] == old["participants_sha256"]
-                            && owner["previous_generation"] == old["generation"]
-                            && owner["generation"] != old["generation"]
-                            && successor.len() == prior.len() + count
-                            && successor[..prior.len()] == prior[..]
-                            && bound("network-object-") == 12
-                            && bound("registry-service-object-") == 5
-                            && bound("certificate-object-") >= 1
-                            && bound("ingress-object-") == 3
-                            && !prior.iter().any(|r| {
-                                r["id"]
-                                    .as_str()
-                                    .is_some_and(|v| v.starts_with("registry-endpoint-"))
-                            })
-                            && added.iter().enumerate().all(|(n, r)| {
-                                r["owner"] == old["owner"]
-                                    && r["generation"].as_str().is_some_and(nonce)
-                                    && r["machine"].is_null()
-                                    && r["path"].is_null()
-                                    && r["uid"].is_null()
-                                    && r["name"].is_string()
-                                    && if n == 0 {
-                                        r["kind"] == "endpoint"
-                                            && r["id"] == "registry-endpoint-origin"
-                                            && r["namespace"].is_null()
-                                    } else {
-                                        r["kind"] == "service"
-                                            && r["id"] == format!("{prefix}{n:02}")
-                                            && r["namespace"] == places[n - 1].0
-                                            && r["name"] == places[n - 1].1
-                                    }
-                            }),
-                        Failure::Ownership,
-                    )?;
-                } else if family == "registry-replication" {
-                    let added = &successor[prior.len().min(successor.len())..];
-                    let replicas = super::survivors(&old)?;
-                    let fixed = added.len() == replicas.len() + 2;
-                    require(
-                        owner["scope"] == old["scope"]
-                            && owner["owner"] == old["owner"]
-                            && owner["members"] == old["members"]
-                            && owner["cluster"] == old["cluster"]
-                            && !old["cluster"].is_null()
-                            && owner["fingerprints"] == old["fingerprints"]
-                            && owner["participants_sha256"] == old["participants_sha256"]
-                            && owner["previous_generation"] == old["generation"]
-                            && owner["generation"] != old["generation"]
-                            && fixed
-                            && successor[..prior.len()] == prior[..]
-                            && replicas.iter().all(|m| {
-                                m["member"].as_str().is_some_and(|m| {
-                                    prior
-                                        .iter()
-                                        .any(|r| r["id"] == format!("registry-replica-{m}"))
-                                })
-                            })
-                            && added.iter().all(|r| {
-                                !prior.iter().any(|p| p["id"] == r["id"])
-                                    && r["owner"] == old["owner"]
-                                    && r["generation"].as_str().is_some_and(nonce)
-                                    && r["uid"].is_null()
-                            })
-                            && added.iter().zip(&replicas).all(|(r, m)| {
-                                r["kind"] == "replication"
-                                    && m["member"].as_str().is_some_and(|m| {
-                                        r["id"] == format!("registry-replication-{m}")
-                                    })
-                                    && r["machine"] == m["machine"]
-                                    && r["path"] == "/var/lib/broil-k3s-replication"
-                                    && r["namespace"].is_null()
-                                    && r["name"].is_null()
-                            })
-                            && added[replicas.len().min(added.len())..]
-                                .iter()
-                                .enumerate()
-                                .all(|(n, r)| {
-                                    r["kind"] == "service"
-                                        && r["id"] == format!("registry-reader-object-{:02}", n + 1)
-                                        && r["machine"].is_null()
-                                        && r["path"].is_null()
-                                        && r["namespace"] == "broil-registry"
-                                        && r["name"] == "broil-registry-reader"
-                                }),
-                        Failure::Ownership,
-                    )?;
-                } else if family == "registry-token" {
-                    let added = &successor[prior.len().min(successor.len())..];
-                    let bound = |prefix: &str| {
-                        prior
-                            .iter()
-                            .filter(|r| {
-                                r["id"].as_str().is_some_and(|v| v.starts_with(prefix))
-                                    && r["uid"].is_string()
-                            })
-                            .count()
-                    };
-                    require(
-                        owner["scope"] == old["scope"]
-                            && owner["owner"] == old["owner"]
-                            && owner["members"] == old["members"]
-                            && owner["cluster"] == old["cluster"]
-                            && !old["cluster"].is_null()
-                            && owner["fingerprints"] == old["fingerprints"]
-                            && owner["participants_sha256"] == old["participants_sha256"]
-                            && owner["previous_generation"] == old["generation"]
-                            && owner["generation"] != old["generation"]
-                            && successor.len() == prior.len() + count
-                            && successor[..prior.len()] == prior[..]
-                            && bound("network-object-") == 12
-                            && bound("registry-service-object-") == 5
-                            && bound("registry-endpoint-object-") == 3
-                            && bound("registry-auth-object-signing") == 1
-                            && !prior
-                                .iter()
-                                .any(|r| r["id"].as_str().is_some_and(|v| v.starts_with(&prefix)))
-                            && added.iter().enumerate().all(|(n, r)| {
-                                r["kind"] == "service"
-                                    && r["id"] == format!("{prefix}{:02}", n + 1)
-                                    && r["owner"] == old["owner"]
-                                    && r["generation"].as_str().is_some_and(nonce)
-                                    && r["machine"].is_null()
-                                    && r["path"].is_null()
-                                    && r["namespace"] == "broil-registry"
-                                    && r["name"] == "broil-registry-token"
-                                    && r["uid"].is_null()
-                            }),
-                        Failure::Ownership,
-                    )?;
-                } else if matches!(family, "issuer" | "certificate" | "registry-auth") {
-                    let (anchor, anchors, namespace) = if family == "registry-auth" {
-                        ("registry-service-object-", 5, "broil-registry")
-                    } else {
-                        ("cert-manager-object-01", 1, "cert-manager")
-                    };
-                    let bound = |prefix: &str| {
-                        prior
-                            .iter()
-                            .filter(|r| {
-                                r["id"].as_str().is_some_and(|v| v.starts_with(prefix))
-                                    && r["uid"].is_string()
-                            })
-                            .count()
-                    };
-                    let added = successor.last().ok_or(Failure::Integrity)?;
-                    require(
-                        owner["scope"] == old["scope"]
-                            && owner["owner"] == old["owner"]
-                            && owner["members"] == old["members"]
-                            && owner["cluster"] == old["cluster"]
-                            && !old["cluster"].is_null()
-                            && owner["fingerprints"] == old["fingerprints"]
-                            && owner["participants_sha256"] == old["participants_sha256"]
-                            && owner["previous_generation"] == old["generation"]
-                            && owner["generation"] != old["generation"]
-                            && successor.len() == prior.len() + count
-                            && successor[..prior.len()] == prior[..]
-                            && bound("network-object-") == 12
-                            && bound(anchor) == anchors
-                            && added["kind"] == planned_shape(family, &old).0
-                            && added["id"]
-                                .as_str()
-                                .is_some_and(|id| id.starts_with(&prefix))
-                            && !prior.iter().any(|r| r["id"] == added["id"])
-                            && added["owner"] == old["owner"]
-                            && added["generation"].as_str().is_some_and(nonce)
-                            && added["machine"] == planned_shape(family, &old).1
-                            && added["path"].is_null()
-                            && added["namespace"] == namespace
-                            && added["name"].is_string()
-                            && added["uid"].is_null(),
-                        Failure::Ownership,
-                    )?;
-                } else {
-                    require(
-                        owner["scope"] == old["scope"]
-                            && owner["owner"] == old["owner"]
-                            && owner["members"] == old["members"]
-                            && owner["cluster"] == old["cluster"]
-                            && !old["cluster"].is_null()
-                            && owner["fingerprints"] == old["fingerprints"]
-                            && owner["participants_sha256"] == old["participants_sha256"]
-                            && owner["previous_generation"] == old["generation"]
-                            && owner["generation"] != old["generation"]
-                            && successor.len() == prior.len() + count
-                            && successor[..prior.len()] == prior[..]
-                            && !prior
-                                .iter()
-                                .any(|r| r["id"].as_str().is_some_and(|v| v.starts_with(&prefix)))
-                            && (family == "network"
-                                || prior
-                                    .iter()
-                                    .filter(|r| {
-                                        r["id"]
-                                            .as_str()
-                                            .is_some_and(|v| v.starts_with("network-object-"))
-                                            && r["uid"].is_string()
-                                    })
-                                    .count()
-                                    == 12)
-                            && successor[prior.len()..].iter().enumerate().all(
-                                |(index, resource)| {
-                                    let (namespace, name) = match family {
-                                        "ingress" => (
-                                            Some("kube-system"),
-                                            super::ingress::INGRESS_OBJECTS[index],
-                                        ),
-                                        "cert-manager" => (None, "cert-manager"),
-                                        _ => NETWORK_OBJECTS[index],
-                                    };
-                                    resource["kind"]
-                                        == if family != "network" || index < 6 {
-                                            "service"
-                                        } else {
-                                            "storage"
-                                        }
-                                        && resource["id"] == format!("{prefix}{:02}", index + 1)
-                                        && resource["owner"] == old["owner"]
-                                        && resource["generation"].as_str().is_some_and(nonce)
-                                        && resource["machine"].is_null()
-                                        && resource["path"].is_null()
-                                        && resource["namespace"] == json!(namespace)
-                                        && resource["name"] == json!(name)
-                                        && resource["uid"].is_null()
-                                },
-                            ),
-                        Failure::Ownership,
-                    )?;
-                }
-                let mut bytes = canonical(&owner)?;
-                schema::validate(&bytes, "owner", 65536)?;
-                bytes.push(b'\n');
-                require(bytes.len() <= 65536, Failure::Bound)?;
-                let temporary = format!(".tmp-{}", sudo_nonce().map_err(|_| Failure::Storage)?);
-                self.revalidate(active)?;
-                let prepared = io::prepare(&h.target, temporary, &bytes, active)?;
-                active.check()?;
-                self.publication.store(1, Ordering::Release);
-                io::publish(&h.target, prepared, "owner.json", Some(identity), active)?;
-                io::sync_parent(&h.target, active)?;
-                self.publication.store(2, Ordering::Release);
-                let operation =
-                    self.snapshots.first().ok_or(Failure::Integrity)?.request["operation"]
-                        .as_str()
-                        .ok_or(Failure::Integrity)?
-                        .to_owned();
-                self.snapshots = vec![self.load(&operation, active)?];
-                self.revalidate(active)?;
-            }
             Action::Verify => self.revalidate(active)?,
             Action::History => {
                 self.history = HistoryRead::default();
-                if !self.acquire(false, true, active)? {
+                if !self.acquire(false, true, active)? || self.uncreated(active)? {
                     return Ok(());
                 }
                 self.structure(active, false)?;
                 self.read_history(active)?;
-                self.revalidate(active)?;
-            }
-            Action::Load(operations) => {
-                self.revalidate(active)?;
-                let mut snapshots = Vec::with_capacity(operations.len());
-                for id in &operations {
-                    require(operation_id(id), Failure::Integrity)?;
-                    snapshots.push(self.load(id, active)?);
-                }
-                self.snapshots = snapshots;
-                self.revalidate(active)?;
-            }
-            Action::Requests(operations) => {
-                self.revalidate(active)?;
-                let h = self.held.as_ref().ok_or(Failure::Ownership)?;
-                let directory =
-                    child(&h.target, "operations", false, active)?.ok_or(Failure::Integrity)?;
-                let mut hashes = Vec::with_capacity(operations.len());
-                for id in &operations {
-                    require(operation_id(id), Failure::Integrity)?;
-                    let operation =
-                        child(&directory, id, false, active)?.ok_or(Failure::Readiness)?;
-                    let request = read(&operation, "request.json", "request", active, &mut 0)?
-                        .ok_or(Failure::Integrity)?;
-                    require(
-                        request["scope"] == self.scope && request["operation"] == id.as_str(),
-                        Failure::Ownership,
-                    )?;
-                    hashes.push(hash("broil-infra-request-v1", &request)?);
-                }
-                self.hashes = hashes;
-                self.revalidate(active)?;
-            }
-            Action::Intent(intent) => {
-                self.revalidate(active)?;
-                require(self.pruning, Failure::Ownership)?;
-                let bytes =
-                    crate::k3s::history::intent::encode(&intent).map_err(|_| Failure::Bound)?;
-                let h = self.held.as_ref().ok_or(Failure::Ownership)?;
-                let history = child(&h.target, "history", true, active)?.ok_or(Failure::Storage)?;
-                let current = self.read_intent(active)?.map(|(_, identity)| identity);
-                require(current == self.history.intent_identity, Failure::Ownership)?;
-                let temporary = format!(".tmp-{}", sudo_nonce().map_err(|_| Failure::Storage)?);
-                let prepared = io::prepare(&history, temporary, &bytes, active)?;
-                self.publication.store(1, Ordering::Release);
-                let identity = match current {
-                    Some(expected) => {
-                        io::publish(&history, prepared, "intent.json", Some(expected), active)?
-                    }
-                    None => io::publish_new(&history, prepared, "intent.json", active)?
-                        .ok_or(Failure::Busy)?,
-                };
-                io::sync_parent(&history, active)?;
-                self.publication.store(2, Ordering::Release);
-                self.history.intent = Some(*intent);
-                self.history.intent_identity = Some(identity);
-                self.revalidate(active)?;
-            }
-            Action::RemoveIntent => {
-                self.revalidate(active)?;
-                require(self.pruning, Failure::Ownership)?;
-                let h = self.held.as_ref().ok_or(Failure::Ownership)?;
-                let history =
-                    child(&h.target, "history", false, active)?.ok_or(Failure::Integrity)?;
-                let current = self.read_intent(active)?.map(|(_, identity)| identity);
-                require(
-                    current.is_some() && current == self.history.intent_identity,
-                    Failure::Ownership,
-                )?;
-                active.sys(|| {
-                    rustix::fs::unlinkat(&history, "intent.json", rustix::fs::AtFlags::empty())
-                })?;
-                io::sync_parent(&history, active)?;
-                self.history.intent = None;
-                self.history.intent_identity = None;
-                self.revalidate(active)?;
-            }
-            Action::Trash { candidates, batch } => {
-                self.revalidate(active)?;
-                require(self.pruning, Failure::Ownership)?;
-                let h = self.held.as_ref().ok_or(Failure::Ownership)?;
-                let operations =
-                    child(&h.target, "operations", false, active)?.ok_or(Failure::Integrity)?;
-                let history = child(&h.target, "history", true, active)?.ok_or(Failure::Storage)?;
-                let trash = child(&history, "trash", true, active)?.ok_or(Failure::Storage)?;
-                let candidates: std::collections::BTreeSet<String> =
-                    candidates.into_iter().collect();
-                let present = names(&trash, OPERATION_CAP, active)?;
-                require(
-                    present.iter().all(|id| candidates.contains(id)),
-                    Failure::Integrity,
-                )?;
-                for id in &batch {
-                    require(
-                        operation_id(id) && candidates.contains(id),
-                        Failure::Integrity,
-                    )?;
-                    if child(&operations, id, false, active)?.is_none() {
-                        continue;
-                    }
-                    active.check()?;
-                    self.publication.store(1, Ordering::Release);
-                    active.sys(|| {
-                        rustix::fs::renameat_with(
-                            &operations,
-                            id.as_str(),
-                            &trash,
-                            id.as_str(),
-                            rustix::fs::RenameFlags::NOREPLACE,
-                        )
-                    })?;
-                }
-                io::sync_parent(&operations, active)?;
-                io::sync_parent(&trash, active)?;
-                for id in names(&trash, OPERATION_CAP, active)? {
-                    remove_tree(&trash, &id, active)?;
-                }
-                io::sync_parent(&trash, active)?;
-                self.publication.store(2, Ordering::Release);
-                self.revalidate(active)?;
-            }
-            Action::Checkpoint { before, after } => {
-                self.revalidate(active)?;
-                require(self.pruning, Failure::Ownership)?;
-                let bytes = crate::k3s::history::checkpoint::encode(&after)
-                    .map_err(|_| Failure::Integrity)?;
-                let h = self.held.as_ref().ok_or(Failure::Ownership)?;
-                let history = child(&h.target, "history", true, active)?.ok_or(Failure::Storage)?;
-                let current = io::read(
-                    &history,
-                    "checkpoint.json",
-                    crate::k3s::history::checkpoint::LIMIT as u64,
-                    active,
-                )?;
-                let chain = match &current {
-                    None => "0".repeat(64),
-                    Some((raw, _)) => crate::k3s::history::checkpoint::decode(raw)
-                        .map_err(|_| Failure::Integrity)?["chain_sha256"]
-                        .as_str()
-                        .ok_or(Failure::Integrity)?
-                        .to_owned(),
-                };
-                let target = after["chain_sha256"].as_str().ok_or(Failure::Integrity)?;
-                let replace = crate::k3s::history::checkpoint::completion(&chain, &before, target)
-                    .map_err(|_| Failure::Integrity)?;
-                if replace {
-                    let temporary = format!(".tmp-{}", sudo_nonce().map_err(|_| Failure::Storage)?);
-                    let prepared = io::prepare(&history, temporary, &bytes, active)?;
-                    self.publication.store(1, Ordering::Release);
-                    match current {
-                        Some((_, identity)) => {
-                            io::publish(
-                                &history,
-                                prepared,
-                                "checkpoint.json",
-                                Some(identity),
-                                active,
-                            )?;
-                        }
-                        None => {
-                            io::publish_new(&history, prepared, "checkpoint.json", active)?
-                                .ok_or(Failure::Busy)?;
-                        }
-                    }
-                    io::sync_parent(&history, active)?;
-                    self.publication.store(2, Ordering::Release);
-                }
-                self.history.checkpoint = Some(*after);
                 self.revalidate(active)?;
             }
         }
@@ -2340,7 +1551,6 @@ impl Work {
         let operations =
             child(&h.target, "operations", false, active)?.ok_or(Failure::Integrity)?;
         let mut summaries = Vec::new();
-        let mut attempts = std::collections::BTreeMap::new();
         for id in names(&operations, OPERATION_CAP, active)? {
             require(operation_id(&id), Failure::Integrity)?;
             let directory = child(&operations, &id, false, active)?.ok_or(Failure::Integrity)?;
@@ -2363,48 +1573,29 @@ impl Work {
             };
             let directory =
                 child(&directory, "attempts", false, active)?.ok_or(Failure::Integrity)?;
-            let ids = names(&directory, 128, active)?
-                .into_iter()
-                .map(|n| {
-                    n.strip_suffix(".json")
-                        .map(str::to_owned)
-                        .ok_or(Failure::Integrity)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            attempts.insert(id, ids);
+            for name in names(&directory, 128, active)? {
+                require(name.ends_with(".json"), Failure::Integrity)?;
+            }
             summaries.push(summary);
         }
-        let waves = self
-            .load_waves(&owner, active)?
-            .into_iter()
-            .map(|w| json!({"boundary": w.boundary, "gate": w.gate}))
-            .collect();
-        let checkpoint = match child(&h.target, "history", false, active)? {
-            None => None,
-            Some(history) => match io::read(
+        let waves = self.load_waves(&owner, active)?;
+        if let Some(history) = child(&h.target, "history", false, active)? {
+            if let Some((raw, _)) = io::read(
                 &history,
                 "checkpoint.json",
                 crate::k3s::history::checkpoint::LIMIT as u64,
                 active,
             )? {
-                None => None,
-                Some((raw, _)) => {
-                    let checkpoint = crate::k3s::history::checkpoint::decode(&raw)
-                        .map_err(|_| Failure::Integrity)?;
-                    require(checkpoint["scope"] == self.scope, Failure::Ownership)?;
-                    Some(checkpoint)
-                }
-            },
-        };
-        let intent = self.read_intent(active)?;
+                let checkpoint = crate::k3s::history::checkpoint::decode(&raw)
+                    .map_err(|_| Failure::Integrity)?;
+                require(checkpoint["scope"] == self.scope, Failure::Ownership)?;
+            }
+        }
+        self.read_intent(active)?;
         self.history = HistoryRead {
             owner: Some(owner),
             summaries,
-            attempts,
             waves,
-            checkpoint,
-            intent_identity: intent.as_ref().map(|(_, identity)| *identity),
-            intent: intent.map(|(intent, _)| intent),
         };
         Ok(())
     }
@@ -2528,6 +1719,9 @@ impl Snapshot {
                 && self.observations.len() <= 4096,
             Failure::Bound,
         )?;
+        if self.request["schema"] == 3 {
+            return self.checked_current(decoded);
+        }
         let request_hash = super::hash("broil-infra-request-v1", &self.request)?;
         let mut ids = std::collections::BTreeSet::new();
         let mut dispatches = std::collections::BTreeSet::new();
@@ -2686,6 +1880,7 @@ impl Snapshot {
                         | "replication-recipe"
                         | "delivery-recipe"
                         | "release-recipe"
+                        | "reset-recipe"
                         | "restart-recipe"
                         | "member-recipe"
                 ) {
@@ -2760,127 +1955,119 @@ impl Snapshot {
             }
             self.validate_observation(o)?;
         }
-        require(
-            self.request["action"] != "prepare-node-registry"
-                || self.steps.is_empty()
-                || self
-                    .observations
-                    .first()
-                    .is_some_and(|o| o["event"]["type"] == "node-registry-supply"),
-            Failure::Integrity,
-        )?;
+        let earlier = super::provenance::earlier_action(&self.request["action"]);
         for step in &self.steps {
-            if step["action"] == "retire-writer" {
+            let action = step["action"].as_str().unwrap_or("");
+            if action == "retire-writer" {
                 self.retirement_payload(step)?;
-            } else if matches!(
-                self.request["action"].as_str(),
-                Some("release-apply" | "release-rollback")
-            ) && matches!(
-                step["action"].as_str(),
-                Some("admit-credential" | "credential:apply-secret")
-            ) {
-                self.release_secret_payload(step)?;
-            } else if matches!(
-                step["action"].as_str(),
-                Some("prepare-input" | "admit-credential")
-            ) || step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("credential:"))
+            } else if earlier {
+                continue;
+            } else if matches!(action, "prepare-input" | "admit-credential")
+                || action.starts_with("credential:")
             {
                 self.consumer_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("bootstrap:"))
-            {
+            } else if action.starts_with("bootstrap:") {
                 self.bootstrap_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("lifecycle:network-"))
-            {
+            } else if action.starts_with("lifecycle:network-") {
                 self.network_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("lifecycle:ingress-"))
+            } else if action.starts_with("lifecycle:release-") && self.request["action"] == "reset"
             {
-                self.ingress_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("lifecycle:cert-manager-"))
-            {
-                self.cert_manager_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("lifecycle:issuer-"))
-            {
-                self.issuer_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("lifecycle:certificate-"))
-            {
-                self.certificate_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("lifecycle:registry-storage-"))
-            {
-                self.registry_storage_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("lifecycle:registry-service-"))
-            {
-                self.registry_service_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("lifecycle:registry-endpoint-"))
-            {
-                self.registry_endpoint_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("lifecycle:registry-auth-"))
-            {
-                self.registry_auth_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("lifecycle:registry-replication-"))
-            {
-                self.registry_replication_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("lifecycle:registry-token-"))
-            {
-                self.registry_token_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("lifecycle:node-"))
-            {
-                self.node_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("lifecycle:delivery-"))
-                && matches!(
-                    self.request["action"].as_str(),
-                    Some("release-apply" | "release-rollback")
-                )
-            {
-                self.release_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("lifecycle:delivery-"))
-            {
-                self.delivery_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("lifecycle:release-"))
-            {
-                self.release_payload(step)?;
-            } else if step["action"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("lifecycle:"))
-            {
+                self.reset_payload(step)?;
+            } else if action.starts_with("lifecycle:") {
                 self.lifecycle_payload(step)?;
             }
         }
         require(self.bytes()? <= 33_554_432, Failure::Bound)
     }
+}
+
+impl Snapshot {
+    fn checked_current(&self, decoded: Option<[usize; 3]>) -> Result<()> {
+        require(
+            self.attempts.len() == 1 && self.steps.len() <= 1024 && self.observations.len() <= 4096,
+            Failure::Bound,
+        )?;
+        let request_hash = super::hash("broil-infra-request-v1", &self.request)?;
+        let attempt = &self.attempts[0];
+        require(
+            attempt["request_sha256"] == request_hash,
+            Failure::Integrity,
+        )?;
+        let members = self.request["members"]
+            .as_array()
+            .ok_or(Failure::Integrity)?;
+        let resources = self.request["resources"]
+            .as_array()
+            .ok_or(Failure::Integrity)?;
+        for (index, step) in self.steps.iter().enumerate() {
+            require(
+                step["step"] == index + 1
+                    && step["attempt"] == attempt["attempt"]
+                    && step["request_sha256"] == request_hash,
+                Failure::Integrity,
+            )?;
+            require(
+                members.contains(&step["recipient"])
+                    && (step["resource"].is_null() || resources.contains(&step["resource"])),
+                Failure::Ownership,
+            )?;
+        }
+        let decoded = decoded.unwrap_or_default();
+        for ((kind, records), skip) in [
+            ("attempt", &self.attempts),
+            ("step-record", &self.steps),
+            ("observation", &self.observations),
+        ]
+        .into_iter()
+        .zip(decoded)
+        {
+            for (index, record) in records.iter().enumerate() {
+                if index >= skip {
+                    schema::decode(&canonical(record)?, kind, 65535)?;
+                }
+                for field in ["scope", "owner", "operation"] {
+                    require(record[field] == self.request[field], Failure::Ownership)?;
+                }
+                require(record["schema"] == 3, Failure::Integrity)?;
+            }
+        }
+        let mut recoveries = 0;
+        for (index, o) in self.observations.iter().enumerate() {
+            require(o["sequence"] == index + 1, Failure::Integrity)?;
+            if o["step"].is_null() {
+                require(
+                    o["attempt"].is_null() || o["attempt"] == attempt["attempt"],
+                    Failure::Integrity,
+                )?;
+                if o["event"]["type"] == "recovery" {
+                    recoveries += 1;
+                }
+            } else {
+                require(
+                    o["attempt"] == attempt["attempt"]
+                        && self.steps.iter().any(|s| s["step"] == o["step"]),
+                    Failure::Integrity,
+                )?;
+            }
+        }
+        require(
+            recoveries == 0
+                || (recoveries == 1
+                    && self
+                        .observations
+                        .last()
+                        .is_some_and(|o| o["event"]["type"] == "recovery")),
+            Failure::Integrity,
+        )?;
+        require(self.bytes()? <= 33_554_432, Failure::Bound)
+    }
+}
+
+fn procedure(step: &Value, name: &str) -> bool {
+    step["action"].as_str().and_then(|a| {
+        a.strip_prefix("host:")
+            .or_else(|| a.strip_prefix("lifecycle:"))
+    }) == Some(name)
 }
 
 pub(super) fn validate_gate(
@@ -2915,7 +2102,8 @@ pub(super) fn validate_gate(
         require(
             snapshot.request["action"] == "join-agent"
                 && snapshot.request["cluster"] == boundary["cluster"]
-                && (snapshot.request["consumer"].is_object()
+                && (snapshot.request["schema"] == 3
+                    || snapshot.request["consumer"].is_object()
                     || snapshot
                         .steps
                         .iter()
@@ -2943,7 +2131,7 @@ pub(super) fn validate_gate(
         let published: Vec<&Value> = snapshot
             .steps
             .iter()
-            .filter(|step| step["action"] == "lifecycle:publish-agent" && snapshot.succeeded(step))
+            .filter(|step| procedure(step, "publish-agent") && snapshot.succeeded(step))
             .collect();
         require(published.len() == 1, Failure::Ownership)?;
         let step = published[0];
@@ -2972,13 +2160,20 @@ pub(super) fn validate_gate(
         .as_str()
         .ok_or(Failure::Integrity)?;
     let observed = load(observer)?;
+    let wave_last = &members[prefix + selected.len() - 1];
     require(
         (observer == last
             || observed.request["action"] == "join-agent"
                 && observed.request["consumer"].is_null()
                 && observed.request["members"] == json!(members)
-                && observed.request["resources"][1]["machine"]
-                    == members[prefix + selected.len() - 1]["machine"])
+                && if observed.request["schema"] == 3 {
+                    observed.observations.iter().any(|o| {
+                        o["event"]["type"] == "agent-join-recipe"
+                            && o["event"]["recipe"]["member"]["member"] == wave_last["member"]
+                    })
+                } else {
+                    observed.request["resources"][1]["machine"] == wave_last["machine"]
+                })
             && succeeded(&observed)?,
         Failure::Ownership,
     )?;
@@ -3007,7 +2202,7 @@ pub(super) fn validate_gate(
         .find(|step| {
             step["step"] == view_event["step"]
                 && step["attempt"] == *attempt
-                && step["action"] == "lifecycle:observe-agent-membership"
+                && procedure(step, "observe-agent-membership")
         })
         .ok_or(Failure::Ownership)?;
     require(view_step["recipient"] == *source, Failure::Ownership)?;
@@ -3065,7 +2260,7 @@ pub(super) fn validate_gate(
             .find(|step| {
                 step["step"] == event["step"]
                     && step["attempt"] == *attempt
-                    && step["action"] == "lifecycle:observe-membership"
+                    && procedure(step, "observe-membership")
             })
             .ok_or(Failure::Ownership)?;
         require(step["recipient"] == **member, Failure::Ownership)?;

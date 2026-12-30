@@ -205,7 +205,6 @@ impl std::fmt::Debug for Body {
 impl Drop for Body {
     fn drop(&mut self) {
         self.0.as_mut_slice().zeroize();
-
     }
 }
 #[derive(Debug)]

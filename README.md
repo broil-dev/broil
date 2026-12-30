@@ -1,7 +1,9 @@
 # Broil
 
 Broil is a project-local command runner for scripts, environment shells,
-configuration inspection, remote machine operations, and encrypted secrets.
+configuration inspection, remote machine operations, encrypted secrets, K3s
+clusters on declared machines, and project images built into K3s's
+containerd.
 
 ## Build From Source
 
@@ -23,12 +25,11 @@ env_vars:
 scripts:
   test: "cargo test"
   serve: "cargo run"
+  t: broil run test "$@"
 environments:
   prod:
     env_vars:
       APP_ENV: prod
-aliases:
-  t: run test
 ```
 
 Run a script:
@@ -52,18 +53,17 @@ broil get name
 broil get --json cfg scripts
 ```
 
-Use aliases and executable commands for shorter project workflows:
+A script is also the short name for a longer command:
 
 ```sh
-broil t
-broil db migrate
+broil run t
 ```
 
-Remote operations use the active `BROIL_ENV` inventory:
+Remote operations use the active environment's inventory:
 
 ```sh
-BROIL_ENV=prod broil remote list --all
-BROIL_ENV=prod broil remote check --all
+broil env prod broil remote list --all
+broil env prod broil remote stats --all
 ```
 
 ## Guides
@@ -71,12 +71,10 @@ BROIL_ENV=prod broil remote check --all
 - [Secrets, optional vault access and migration](docs/secrets.md)
 - [Secret-store examples](docs/examples/secrets/README.md)
 - [Scripts and environments](docs/scripts-and-environments.md)
-- [Aliases](docs/aliases.md)
-- [Executable commands](docs/executable-commands.md)
 - [Get](docs/get.md)
+- [Build images into K3s's containerd](docs/images.md)
 - [Create a K3s target](docs/k3s-create.md)
 - [Inspect and manage a K3s target](docs/k3s-manage.md)
-- [Publish to the managed registry](docs/k3s-registry-publish.md)
 - [Inspect K3s target declarations](docs/k3s.md)
 - [Join the next K3s server](docs/k3s-server-join.md)
 - [Inspect and recover K3s operation records](docs/k3s-operations.md)

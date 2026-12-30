@@ -179,7 +179,7 @@ where
             break;
         };
         running -= 1;
-        let (index, result) = joined.expect("remote check worker panicked");
+        let (index, result) = joined.expect("bounded remote task panicked");
         if fail_fast && failed(&result) {
             stop_scheduling = true;
             if !token.is_cancelled() {

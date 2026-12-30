@@ -1,13 +1,11 @@
 // Copyright 2026 Broil contributors
 // SPDX-License-Identifier: Apache-2.0
 
+use super::controller;
 use super::{Failure, Result, Snapshot, canonical, report, require};
-use super::{
-    cert_manager, certificate, issuer, registry_auth, registry_service, registry_storage,
-    registry_token, rpc,
-};
 use crate::k3s::commands::Refusal;
-use broil_core::k3s::{Issuer, Role};
+use crate::k3s::host::procedures::inspect;
+use broil_core::k3s::Role;
 use broil_remote::scheduler::CancellationToken;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -17,7 +15,7 @@ use std::{
 };
 use tokio::time::Instant;
 
-pub(in crate::k3s) struct Prepared<'a>(rpc::Context<'a>);
+pub(in crate::k3s) struct Prepared<'a>(controller::Context<'a>);
 
 impl<'a> Prepared<'a> {
     pub(in crate::k3s) fn new(
@@ -32,30 +30,47 @@ impl<'a> Prepared<'a> {
             target,
         )
         .map_err(|_| Failure::Configuration)?;
-        if matches!(action, "create" | "reconcile") {
-            if let Some((name, _)) = selected
-                .declaration
-                .infrastructure
-                .issuers
-                .iter()
-                .find(|(_, i)| issuer::acme(i))
-            {
-                return Err(Refusal {
-                    failure: Failure::Capability,
-                    boundary: Some("a later roadmap implements it"),
-                    detail: Some(name.clone()),
-                });
-            }
-        }
-        let context = rpc::Context::new(project, issuer::duplicate(policy)?, target)?;
-        if matches!(action, "create" | "reconcile") {
+        drop(selected);
+        let context = controller::Context::new(project, super::duplicate(policy)?, target)?;
+        if action == "create" {
             gates(&context)?;
         }
         Ok(Self(context))
     }
 
     pub(in crate::k3s) fn plan(&self, action: &str, member: Option<&str>) -> Result<Value> {
-        preview(&self.0, action, member)
+        selected_plan(&self.0, action, member)
+    }
+
+    pub(in crate::k3s) async fn declaration(
+        &self,
+        action: &str,
+    ) -> super::ExecutionResult<Option<String>> {
+        let context = &self.0;
+        if action != "create" {
+            return Ok(None);
+        }
+        let (owner, previous) = records(context).await?;
+        let Some(owner) = owner else {
+            return Ok(None);
+        };
+        let recorded = &owner["fingerprints"]["config_sha256"];
+        if *recorded == context.owner_fingerprints["config_sha256"] {
+            return Ok(None);
+        }
+        let Some(fixed) = previous.iter().find(|s| {
+            s.request["fingerprints"]["config_sha256"] == *recorded
+                && s.request["config"].is_object()
+        }) else {
+            return Ok(None);
+        };
+        let Some(field) = changed_field(&fixed.request["config"], &context.config) else {
+            return Ok(None);
+        };
+        let target = context.scope["target"].as_str().ok_or(Failure::Integrity)?;
+        Ok(Some(format!(
+            "{field} of target {target} changed since creation, so run k3s plan {target} --action recreate --observe"
+        )))
     }
 
     pub(in crate::k3s) async fn run(
@@ -71,7 +86,139 @@ impl<'a> Prepared<'a> {
     }
 }
 
-fn gates(context: &rpc::Context<'_>) -> std::result::Result<(), Refusal> {
+fn field_order(path: &[String]) -> &'static [&'static str] {
+    let last = path.last().map(String::as_str);
+    match (path.len(), last) {
+        (0, _) => &[
+            "version",
+            "members",
+            "api",
+            "registration_endpoint",
+            "network",
+            "credentials",
+            "privilege",
+            "bootstrap",
+            "agent_wave_size",
+            "operation_timeout",
+            "step_timeout",
+        ],
+        (_, Some("members")) => &[
+            "machine",
+            "role",
+            "name",
+            "node_ip",
+            "interface",
+            "labels",
+            "taints",
+        ],
+        (1, Some("api")) => &["endpoint", "tls_sans"],
+        (1, Some("network")) => &[
+            "pod_cidr",
+            "service_cidr",
+            "cluster_dns",
+            "cluster_domain",
+            "flannel",
+        ],
+        (1, Some("credentials")) => &["server_token", "agent_token"],
+        (1, Some("bootstrap")) => &["mode", "manifest", "bundle"],
+        _ => &[],
+    }
+}
+
+fn first_difference(
+    old: &Value,
+    new: &Value,
+    path: &mut Vec<String>,
+    shown: String,
+) -> Option<String> {
+    if old == new {
+        return None;
+    }
+    let join = |key: &str| {
+        if shown.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{shown}.{key}")
+        }
+    };
+    match (old, new) {
+        (Value::Object(a), Value::Object(b)) => {
+            let order = field_order(path);
+            let mut keys: Vec<&str> = order
+                .iter()
+                .copied()
+                .filter(|k| a.contains_key(*k) || b.contains_key(*k))
+                .collect();
+            let mut rest: Vec<&str> = a
+                .keys()
+                .chain(b.keys())
+                .map(String::as_str)
+                .filter(|k| !order.contains(k))
+                .collect();
+            rest.sort_unstable();
+            rest.dedup();
+            keys.extend(rest);
+            for key in keys {
+                let (x, y) = (
+                    a.get(key).unwrap_or(&Value::Null),
+                    b.get(key).unwrap_or(&Value::Null),
+                );
+                path.push(key.to_owned());
+                let found = first_difference(x, y, path, join(key));
+                path.pop();
+                if found.is_some() {
+                    return found;
+                }
+            }
+            Some(shown)
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            for index in 0..a.len().max(b.len()) {
+                let at = format!("{shown}[{index}]");
+                match (a.get(index), b.get(index)) {
+                    (Some(x), Some(y)) => {
+                        if let Some(found) = first_difference(x, y, path, at) {
+                            return Some(found);
+                        }
+                    }
+                    _ => return Some(at),
+                }
+            }
+            Some(shown)
+        }
+        _ => Some(shown),
+    }
+}
+
+fn changed_field(recorded: &Value, current: &Value) -> Option<String> {
+    let target = first_difference(
+        &recorded["target"],
+        &current["target"],
+        &mut Vec::new(),
+        String::new(),
+    );
+    if let Some(field) = target {
+        return Some(if field.is_empty() {
+            "target".into()
+        } else {
+            field
+        });
+    }
+    let mut parts: Vec<&String> = recorded
+        .as_object()?
+        .keys()
+        .chain(current.as_object()?.keys())
+        .filter(|k| k.as_str() != "target")
+        .collect();
+    parts.sort_unstable();
+    parts.dedup();
+    parts
+        .into_iter()
+        .find(|k| recorded.get(k.as_str()) != current.get(k.as_str()))
+        .cloned()
+}
+
+fn gates(context: &controller::Context<'_>) -> std::result::Result<(), Refusal> {
     let target = context.selected.declaration;
     require(target.members.len() <= 128, Failure::Bound)?;
     require(
@@ -88,37 +235,11 @@ fn gates(context: &rpc::Context<'_>) -> std::result::Result<(), Refusal> {
             .is_some_and(|m| m.role == Role::Server),
         Failure::Configuration,
     )?;
-    let profile: Value =
-        serde_json::from_slice(crate::k3s::PROFILE).map_err(|_| Failure::Configuration)?;
-    cert_manager::version(&profile, &target.infrastructure.cert_manager_version)?;
-    for c in target.infrastructure.certificates.values() {
-        let (duration, renew_before) = certificate::lifetime(c);
-        certificate::duration_gate(duration, renew_before)?;
-    }
-    registry_gates(context)?;
-    cert_manager::reference_fit(context).map_err(|failure| Refusal {
+    super::network::reference_fit(context).map_err(|failure| Refusal {
         failure,
         boundary: None,
         detail: Some(target.members.len().to_string()),
     })
-}
-
-pub(super) fn registry_gates(context: &rpc::Context<'_>) -> std::result::Result<(), Refusal> {
-    let target = context.selected.declaration;
-    let profile: Value =
-        serde_json::from_slice(crate::k3s::PROFILE).map_err(|_| Failure::Configuration)?;
-    if let Some(registry) = &target.registry {
-        registry_storage::gate(Some(&registry.certificate), &target.infrastructure)?;
-        for member in &target.members {
-            registry_storage::replica_id(&member.name)?;
-            super::registry_replication::replication_id(&member.name)?;
-        }
-        registry_service::gate(registry, &profile["registry"])?;
-        registry_auth::gates(Some(registry), &target.infrastructure)?;
-        registry_auth::bounds(registry)?;
-        registry_token::fit(context)?;
-    }
-    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,13 +253,6 @@ struct Stage {
 enum Ceiling {
     None,
     Network,
-    ServiceUnobserved,
-    Certificate,
-    RegistryService,
-    Replication,
-    Switch,
-    Publication,
-    Grants,
 }
 
 #[derive(Clone, Copy)]
@@ -160,43 +274,6 @@ impl Stage {
             "agents" => vec![("join_agents", Ceiling::None, 0)],
             "node-join" => vec![("join_agent", Ceiling::None, 0)],
             "network" => vec![("reconcile_network", Ceiling::Network, 900)],
-            "ingress" => vec![("reconcile_ingress", Ceiling::ServiceUnobserved, 600)],
-            "cert-manager" => vec![("reconcile_cert_manager", Ceiling::ServiceUnobserved, 900)],
-            "issuers" => vec![("reconcile_issuer", Ceiling::ServiceUnobserved, 300)],
-            "certificates" => vec![("reconcile_certificate", Ceiling::Certificate, 600)],
-            "registry" | "registry-only" => vec![
-                ("reconcile_registry_storage", Ceiling::None, 0),
-                ("reconcile_registry_service", Ceiling::RegistryService, 600),
-                ("reconcile_registry_endpoint", Ceiling::None, 0),
-                ("reconcile_registry_auth", Ceiling::None, 0),
-                ("reconcile_registry_token", Ceiling::Switch, 900),
-                ("reconcile_registry_principals", Ceiling::None, 0),
-                (
-                    "reconcile_registry_token",
-                    if self.name == "registry-only" {
-                        Ceiling::Grants
-                    } else {
-                        Ceiling::Publication
-                    },
-                    600,
-                ),
-            ],
-            "registry-replication" => {
-                vec![("reconcile_registry_replication", Ceiling::Replication, 900)]
-            }
-            "registry-signing" => vec![("reconcile_registry_auth", Ceiling::None, 0)],
-            "registry-principal-change" => vec![("change_registry_principal", Ceiling::None, 0)],
-            "registry-token-update" => {
-                vec![("reconcile_registry_token", Ceiling::Publication, 600)]
-            }
-            "node-registry-change" => vec![("change_node_registry", Ceiling::None, 0)],
-            "node-registries" => vec![("node_registries", Ceiling::None, 0)],
-            "declaration" => vec![("rebind_declaration", Ceiling::None, 0)],
-            "replace-begin" => vec![("replace_begin", Ceiling::None, 0)],
-            "replace-hosts" => vec![("prepare_replacement_host", Ceiling::None, 0)],
-            "replace-supply" => vec![("supply_replacement", Ceiling::None, 0)],
-            "replace-join" => vec![("join_replacement", Ceiling::None, 0)],
-            "replace-complete" => vec![("replace_complete", Ceiling::None, 0)],
             _ => Vec::new(),
         };
         entries
@@ -210,18 +287,15 @@ impl Stage {
     }
 
     fn public_name(&self) -> &'static str {
-        match self.name {
-            "registry-only"
-            | "registry-signing"
-            | "registry-principal-change"
-            | "registry-token-update" => "registry",
-            "node-registry-change" => "node-registries",
-            name => name,
-        }
+        self.name
     }
 }
 
-fn stages(context: &rpc::Context<'_>, action: &str, member: Option<&str>) -> Result<Vec<Stage>> {
+fn stages(
+    context: &controller::Context<'_>,
+    action: &str,
+    member: Option<&str>,
+) -> Result<Vec<Stage>> {
     let target = context.selected.declaration;
     let mut stages = Vec::new();
     let mut add = |name, subject, members| {
@@ -238,50 +312,6 @@ fn stages(context: &rpc::Context<'_>, action: &str, member: Option<&str>) -> Res
         .filter(|(_, m)| m.role == Role::Agent)
         .map(|(i, _)| i)
         .collect();
-    if action == "registry-reconcile" {
-        require(target.registry.is_some(), Failure::Configuration)?;
-        add("registry-only", None, Vec::new());
-        return Ok(stages);
-    }
-    if action == "credentials-reconcile" {
-        match member.ok_or(Failure::Configuration)? {
-            "admin" => add("admin", None, vec![0]),
-            "infrastructure-tls" => {
-                for name in target.infrastructure.issuers.keys() {
-                    add("issuers", Some(name.clone()), Vec::new());
-                }
-                for name in target.infrastructure.certificates.keys() {
-                    add("certificates", Some(name.clone()), Vec::new());
-                }
-            }
-            "registry-auth" => {
-                let registry = target.registry.as_ref().ok_or(Failure::Configuration)?;
-                add("registry-signing", None, Vec::new());
-                for name in registry.authentication.principals.keys() {
-                    add("registry-principal-change", Some(name.clone()), Vec::new());
-                }
-                add("registry-token-update", None, Vec::new());
-            }
-            "node-pull" => {
-                for entry in &target.node_registries {
-                    add(
-                        "registry-principal-change",
-                        Some(entry.username.clone()),
-                        Vec::new(),
-                    );
-                    add("registry-token-update", None, Vec::new());
-                    add(
-                        "node-registry-change",
-                        Some(entry.registry.clone()),
-                        (0..target.members.len()).collect(),
-                    );
-                    add("registry-token-update", None, Vec::new());
-                }
-            }
-            _ => return Err(Failure::Capability),
-        }
-        return Ok(stages);
-    }
     if action == "node-join" {
         let i = target
             .members
@@ -304,11 +334,8 @@ fn stages(context: &rpc::Context<'_>, action: &str, member: Option<&str>) -> Res
         add("agents", None, agents);
         return Ok(stages);
     }
-    require(
-        matches!(action, "create" | "reconcile"),
-        Failure::Capability,
-    )?;
-    if action == "create" {
+    require(action == "create", Failure::Capability)?;
+    {
         add("hosts", None, (0..target.members.len()).collect());
         add(
             "first-server",
@@ -328,27 +355,8 @@ fn stages(context: &rpc::Context<'_>, action: &str, member: Option<&str>) -> Res
             add("agents", None, agents);
         }
     }
-    for name in ["network", "ingress", "cert-manager"] {
-        add(name, None, Vec::new());
-    }
-    for name in target.infrastructure.issuers.keys() {
-        add("issuers", Some(name.clone()), Vec::new());
-    }
-    for name in target.infrastructure.certificates.keys() {
-        add("certificates", Some(name.clone()), Vec::new());
-    }
-    if target.registry.is_some() {
-        add("registry", None, Vec::new());
-        add("registry-replication", None, Vec::new());
-    }
-    if !target.node_registries.is_empty() {
-        add("node-registries", None, (0..target.members.len()).collect());
-    }
+    add("network", None, Vec::new());
     Ok(stages)
-}
-
-fn reference(r: &broil_core::images::SecretReference) -> Value {
-    json!({"set":r.set,"key":r.key})
 }
 
 use crate::k3s::origin;
@@ -366,42 +374,7 @@ fn resource(
         "name":name,"identity_source":identity_source,"attributes":attributes})
 }
 
-fn resources(context: &rpc::Context<'_>, stage: &Stage) -> Result<Vec<Value>> {
-    if stage.name == "admin" {
-        let member = &context.selected.declaration.members[0];
-        return Ok(vec![resource(
-            "administrator-access",
-            None,
-            Some(&member.machine),
-            None,
-            None,
-            "declaration",
-            json!({"api_endpoint":context.selected.declaration.api.endpoint.supplied,"mode":"check"}),
-        )]);
-    }
-    if stage.name.starts_with("replace-") {
-        return Ok(Vec::new());
-    }
-    if stage.name != stage.public_name() {
-        let mut mapped = stage.clone();
-        mapped.name = stage.public_name();
-        mapped.subject = None;
-        let mut rows = resources(context, &mapped)?;
-        rows.retain(|r| match stage.name {
-            "registry-signing" => r["attributes"]["consumer"] == "signing",
-            "registry-principal-change" => {
-                r["attributes"]["principal"].as_str() == stage.subject.as_deref()
-            }
-            "registry-token-update" => r["name"] == "broil-registry-token",
-            "node-registry-change" => {
-                r["kind"] == "node-registry-configuration"
-                    || r["subject"].as_str() == stage.subject.as_deref()
-            }
-            "registry-only" => true,
-            _ => false,
-        });
-        return Ok(rows);
-    }
+fn resources(context: &controller::Context<'_>, stage: &Stage) -> Result<Vec<Value>> {
     let t = context.selected.declaration;
     let mut out = Vec::new();
     let subject = stage.subject.as_deref();
@@ -423,269 +396,13 @@ fn resources(context: &rpc::Context<'_>, stage: &Stage) -> Result<Vec<Value>> {
         };
     match stage.name {
         "network" => {
-            let kinds = [
-                "ServiceAccount",
-                "ClusterRole",
-                "ClusterRoleBinding",
-                "ConfigMap",
-                "Deployment",
-                "Service",
-                "ServiceAccount",
-                "ClusterRole",
-                "ClusterRoleBinding",
-                "Deployment",
-                "StorageClass",
-                "ConfigMap",
-            ];
-            for ((namespace, name), kind) in super::store::NETWORK_OBJECTS.iter().zip(kinds) {
-                object(
-                    kind,
-                    *namespace,
-                    Some(*name),
-                    json!({"pod_cidr":format!("{}/{}",t.network.pod_cidr.network,t.network.pod_cidr.prefix),
-                    "service_cidr":format!("{}/{}",t.network.service_cidr.network,t.network.service_cidr.prefix),
-                    "cluster_dns":t.network.cluster_dns.to_string(),"cluster_domain":context.selected.cluster_domain,"storage_class":"local-path"}),
-                );
-            }
-        }
-        "ingress" => {
-            let attrs = json!({"placement":t.infrastructure.ingress_members,"ports":[80,443],"exposure":"host-ports","observation":"managed"});
-            for (kind, name) in [
-                ("HelmChart", "traefik-crd"),
-                ("HelmChart", "traefik"),
-                ("DaemonSet", "svclb-traefik"),
-            ] {
-                object(kind, Some("kube-system"), Some(name), attrs.clone());
-            }
-            for chart in ["traefik-crd", "traefik"] {
-                for (kind, prefix, namespace) in [
-                    ("Job", "helm-install-", Some("kube-system")),
-                    ("ServiceAccount", "helm-", Some("kube-system")),
-                    ("ClusterRoleBinding", "helm-kube-system-", None),
-                    ("Secret", "chart-values-", Some("kube-system")),
-                    ("ConfigMap", "chart-content-", Some("kube-system")),
-                ] {
-                    object(
-                        kind,
-                        namespace,
-                        Some(&format!("{prefix}{chart}")),
-                        json!({"observation":"result"}),
-                    );
-                }
-            }
-            for chart in ["traefik-crd", "traefik"] {
-                object(
-                    "Secret",
-                    Some("kube-system"),
-                    Some(&format!("sh.helm.release.v1.{chart}.v1")),
-                    json!({"observation":"result"}),
-                );
-            }
-            for (group, names) in [
-                (
-                    "traefik.io",
-                    "ingressroutes ingressroutetcps ingressrouteudps middlewares middlewaretcps serverstransports serverstransporttcps tlsoptions tlsstores traefikservices",
-                ),
-                (
-                    "hub.traefik.io",
-                    "accesscontrolpolicies aiservices apiauths apibundles apicatalogitems apiplans apiportalauths apiportals apiratelimits apis apiversions contentitems managedapplications managedsubscriptions uplinks",
-                ),
-                (
-                    "gateway.networking.k8s.io",
-                    "backendtlspolicies gatewayclasses gateways grpcroutes httproutes listenersets referencegrants tlsroutes",
-                ),
-            ] {
-                for name in names.split_whitespace() {
-                    object(
-                        "CustomResourceDefinition",
-                        None,
-                        Some(&format!("{name}.{group}")),
-                        json!({"observation":"result"}),
-                    );
-                }
-            }
-            for (kind, ns, name) in [
-                ("ServiceAccount", Some("kube-system"), "traefik"),
-                ("ClusterRole", None, "traefik-kube-system"),
-                ("ClusterRoleBinding", None, "traefik-kube-system"),
-                ("DaemonSet", Some("kube-system"), "traefik"),
-                ("Service", Some("kube-system"), "traefik"),
-                ("IngressClass", None, "traefik"),
-            ] {
-                object(kind, ns, Some(name), json!({"observation":"result"}));
-            }
-        }
-        "cert-manager" => {
-            for (_, kind, ns, name) in cert_manager::identities() {
-                object(kind, ns, Some(name), json!({}));
-            }
-        }
-        "issuers" => {
-            let name = subject.ok_or(Failure::Integrity)?;
-            let declared = t
-                .infrastructure
-                .issuers
-                .get(name)
-                .ok_or(Failure::Configuration)?;
-            let refs = match declared {
-                Issuer::PrivateCa { certificate, key } => {
-                    json!({"certificate":reference(certificate),"key":reference(key)})
-                }
-                Issuer::AcmeHttp01 { account_key, .. } => {
-                    json!({"account_key":reference(account_key)})
-                }
-            };
-            object(
-                "ClusterIssuer",
-                None,
-                None,
-                json!({"issuer":name,"kind":if issuer::acme(declared) { "acme-http01" } else { "private-ca" }}),
-            );
-            object("Secret", Some("cert-manager"), None, refs);
-        }
-        "certificates" => {
-            let c = &t.infrastructure.certificates[subject.ok_or(Failure::Integrity)?];
-            let (duration, renew_before) = certificate::lifetime(c);
-            let attrs = json!({"issuer":c.issuer,"dns_names":c.dns_names,"duration_seconds":duration,"renew_before_seconds":renew_before});
-            for kind in ["Certificate", "Secret"] {
-                object(kind, Some("cert-manager"), None, attrs.clone());
-            }
-        }
-        "registry" => {
-            let registry = t.registry.as_ref().ok_or(Failure::Configuration)?;
-            let entry = &context.selected.registries[&registry.endpoint];
-            let attrs = json!({"registry":registry.name,"placement":registry.member,
-                "storage_path":registry.storage.path,"storage_class":"","capacity_mib":registry.storage.capacity_mib});
-            out.push(resource(
-                "storage-directory",
-                Some(&registry.name),
-                t.members
-                    .iter()
-                    .find(|m| m.name == registry.member)
-                    .map(|m| m.machine.as_str()),
-                None,
-                Some(&registry.storage.path),
-                "declaration",
-                attrs.clone(),
-            ));
-            out.push(resource(
-                "PersistentVolume",
-                Some(&registry.name),
-                None,
-                None,
-                None,
-                "execution",
-                attrs,
-            ));
-            for (kind, ns, name) in [
-                ("Namespace", None, Some("broil-registry")),
-                (
-                    "NetworkPolicy",
-                    Some("broil-registry"),
-                    Some("broil-registry"),
-                ),
-                ("ConfigMap", Some("broil-registry"), Some("broil-registry")),
-                ("PersistentVolumeClaim", Some("broil-registry"), None),
-                ("Service", Some("broil-registry"), Some("broil-registry")),
-                ("Deployment", Some("broil-registry"), Some("broil-registry")),
-            ] {
-                out.push(resource(
-                    kind,
-                    Some(&registry.name),
-                    None,
-                    ns,
-                    name,
-                    if name.is_some() {
-                        "profile"
-                    } else {
-                        "execution"
-                    },
-                    json!({"placement":registry.member}),
-                ));
-            }
-            out.push(resource(
-                "endpoint",
-                Some(&registry.name),
-                None,
-                None,
-                Some(&origin(&entry.declaration.endpoint)),
-                "declaration",
-                json!({"catalog":registry.endpoint,"ca_path":entry.ca}),
-            ));
-            for (kind, ns, name) in [
-                ("NetworkPolicy", "broil-registry", "broil-registry-endpoint"),
-                ("IngressRoute", "cert-manager", "broil-registry-tls"),
-                ("IngressRoute", "broil-registry", "broil-registry"),
-            ] {
-                out.push(resource(
-                    kind,
-                    Some(&registry.name),
-                    None,
-                    Some(ns),
-                    Some(name),
-                    "profile",
-                    json!({}),
-                ));
-            }
-            out.push(resource("Secret", Some(&registry.name), None, Some("broil-registry"), None, "execution",
-                json!({"consumer":"signing","reference":registry.authentication.signing_key.as_ref().map(reference)})));
-            let token = entry
-                .declaration
-                .auth
-                .get(&broil_core::images::RegistryPurpose::Push)
-                .and_then(|auth| match &auth.credential {
-                    broil_core::images::RegistryCredential::Password { token_service, .. } => {
-                        token_service.as_ref()
-                    }
-                    _ => None,
-                });
-            for kind in [
-                "NetworkPolicy",
-                "Secret",
-                "Deployment",
-                "Service",
-                "IngressRoute",
-            ] {
-                out.push(resource(kind, Some(&registry.name), None, Some("broil-registry"), Some("broil-registry-token"), "profile",
-                    json!({"realm":token.map(|t| t.realm.supplied.as_str()),"service":token.map(|t| t.service.as_str())})));
-            }
-            for (name, p) in &registry.authentication.principals {
-                let actions: Vec<_> = p
-                    .actions
-                    .iter()
-                    .map(|a| match a {
-                        broil_core::k3s::RegistryAction::Pull => "pull",
-                        broil_core::k3s::RegistryAction::Push => "push",
-                        broil_core::k3s::RegistryAction::Delete => "delete",
-                    })
-                    .collect();
-                out.push(resource("Secret", Some(name), None, Some("broil-registry"), None, "execution",
-                    json!({"principal":name,"repositories":p.repositories,"actions":actions,"reference":reference(&p.password)})));
-            }
-        }
-        "registry-replication" => {
-            let registry = t.registry.as_ref().ok_or(Failure::Configuration)?;
-            for m in &t.members {
-                out.push(resource(
-                    "replication-directory",
-                    Some(&registry.name),
-                    Some(&m.machine),
-                    None,
-                    Some(super::registry_replication::PATH),
-                    "profile",
-                    json!({"member":m.name,"storage_path":registry.storage.path}),
-                ));
-            }
-            for kind in ["ConfigMap", "DaemonSet"] {
-                out.push(resource(
-                    kind,
-                    Some(&registry.name),
-                    None,
-                    Some("broil-registry"),
-                    Some("broil-registry-reader"),
-                    "profile",
-                    json!({"listen":"127.0.0.1:5599"}),
-                ));
+            let attributes = json!({
+                "pod_cidr":format!("{}/{}",t.network.pod_cidr.network,t.network.pod_cidr.prefix),
+                "service_cidr":format!("{}/{}",t.network.service_cidr.network,t.network.service_cidr.prefix),
+                "cluster_dns":t.network.cluster_dns.to_string(),
+                "cluster_domain":context.selected.cluster_domain});
+            for (kind, namespace, name) in super::network::ADDONS {
+                object(kind, namespace, name, attributes.clone());
             }
         }
         _ => {
@@ -741,10 +458,6 @@ fn resources(context: &rpc::Context<'_>, stage: &Stage) -> Result<Vec<Value>> {
                         attrs["wave_size"] = json!(context.selected.agent_wave_size);
                         &["agent-configuration", "agent-service", "Node"]
                     }
-                    "node-registries" => {
-                        attrs = json!({"action":"controlled-restart"});
-                        &["node-registry-configuration"]
-                    }
                     _ => return Err(Failure::Integrity),
                 };
                 for kind in kinds {
@@ -762,36 +475,34 @@ fn resources(context: &rpc::Context<'_>, stage: &Stage) -> Result<Vec<Value>> {
                         attrs.clone(),
                     ));
                 }
-                if stage.name == "node-registries" {
-                    for r in &t.node_registries {
-                        let entry = &context.selected.registries[&r.registry];
-                        out.push(resource("registry-access", Some(&r.registry), Some(&m.machine), None,
-                            Some(&r.registry), "declaration", json!({"catalog":r.registry,"origin":origin(&entry.declaration.endpoint),
-                                "ca_path":entry.ca,"reference":reference(&r.password),"action":"controlled-restart"})));
-                    }
-                }
             }
         }
     }
     Ok(out)
 }
 
-fn preview(context: &rpc::Context<'_>, action: &str, member: Option<&str>) -> Result<Value> {
+fn preview(context: &controller::Context<'_>, action: &str, member: Option<&str>) -> Result<Value> {
     let selected = stages(context, action, member)?;
     preview_stages(context, action, &selected)
 }
 
-fn preview_stages(context: &rpc::Context<'_>, action: &str, selected: &[Stage]) -> Result<Value> {
+fn preview_stages(
+    context: &controller::Context<'_>,
+    action: &str,
+    selected: &[Stage],
+) -> Result<Value> {
     let mut stages = Vec::new();
     for stage in selected {
-        let calls: Vec<_> = stage.calls().iter().map(|call| json!({"action":call.action,"wait_bound_ms":call.seconds*1000,
+        let calls: Vec<_> = stage
+            .calls()
+            .iter()
+            .map(|call| {
+                json!({"action":call.action,"wait_bound_ms":call.seconds*1000,
             "wait_condition":match call.ceiling {
-                Ceiling::None => json!(null), Ceiling::Network => json!({"services":"unobserved","storage":"unobserved"}),
-                Ceiling::ServiceUnobserved => json!({"services":"unobserved"}), Ceiling::Certificate => json!({"services":"ready"}),
-                Ceiling::RegistryService => json!({"services":"ready"}),
-                Ceiling::Replication => json!({"services":"ready","storage":"ready"}),
-                Ceiling::Switch => json!({"stage":"switch"}),
-                Ceiling::Publication | Ceiling::Grants => json!({"services":"ready","publication":"unobserved"})}})).collect();
+                Ceiling::None => json!(null),
+                Ceiling::Network => json!({"services":"ready","storage":"ready"})}})
+            })
+            .collect();
         stages.push(
             json!({"stage":stage.public_name(),"subject":stage.subject,"operations":calls,
             "resources":resources(context,stage)?}),
@@ -812,46 +523,27 @@ fn preview_stages(context: &rpc::Context<'_>, action: &str, selected: &[Stage]) 
         .as_array()
         .ok_or(Failure::Integrity)?
         .iter()
-        .filter(|r| {
-            let consumer = r["consumer"].as_str().unwrap_or("");
-            matches!(action, "create" | "reconcile")
-                && !consumer.starts_with("supply-recovery-")
-                && (action == "create" || consumer != "supply-initial-server")
-        })
+        .filter(|r| action == "create" && r["consumer"] == "supply-initial-server")
         .map(|r| json!({"set":r["set"],"key":r["key"]}))
         .collect();
-    let files: Vec<_> = if matches!(action, "create" | "reconcile") {
-        context
-            .selected
-            .registries
-            .values()
-            .filter_map(|r| r.ca.clone())
-            .chain(
-                context
-                    .selected
-                    .declaration
-                    .registry
-                    .as_ref()
-                    .and_then(|r| r.authentication.signing_certificate.as_ref())
-                    .map(|p| context.project.broil_root.join(p)),
-            )
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let files: Vec<Value> = Vec::new();
     Ok(
         json!({"format_version":1,"scope":context.scope,"view":"plan","action":action,"observed":false,
-        "members":members,"stages":stages,"prerequisites":{
-            "bootstrap_manifest":context.selected.bootstrap_manifest,"bootstrap_bundle":context.selected.bootstrap_bundle,
-            "files":files,"references":references},
+        "members":members,"stages":stages,"prerequisites":{"files":files,"references":references},
         "unknown":["ownership","history","member-identities","resource-identities","readiness","owner-record-fit","store-capacity","live-budgets"]}),
     )
 }
 
 pub(super) async fn records(
-    context: &rpc::Context<'_>,
+    context: &controller::Context<'_>,
 ) -> super::ExecutionResult<(Option<Value>, Vec<Snapshot>)> {
-    let mut local = super::session::Local::new(context)?;
+    let root = &context.project.broil_root;
+    if super::deletion::marker(root, &context.scope)?.is_some()
+        || super::deletion::uncreated(root, &context.scope)?
+    {
+        return Ok((None, Vec::new()));
+    }
+    let mut local = super::session::Local::open(context)?;
     let result = local
         .work(|store| {
             let snapshots = store.read_operations(None).map_err(|e| e.failure)?;
@@ -863,10 +555,6 @@ pub(super) async fn records(
         })
         .await;
     local.complete(result, &context.clock).await
-}
-
-fn newest(snapshots: &[Snapshot]) -> Option<&Snapshot> {
-    snapshots.iter().min_by(|a, b| record_order(a, b))
 }
 
 pub(super) fn record_order(a: &Snapshot, b: &Snapshot) -> std::cmp::Ordering {
@@ -881,35 +569,10 @@ pub(super) fn record_order(a: &Snapshot, b: &Snapshot) -> std::cmp::Ordering {
 }
 
 async fn observe(
-    context: &rpc::Context<'_>,
+    context: &controller::Context<'_>,
     mut preview: Value,
 ) -> super::ExecutionResult<(Value, bool)> {
-    let projection_hash = super::hash("broil-infra-plan-v1", &preview)?;
     let (owner, snapshots) = records(context).await?;
-    let (operation, attempt) = match newest(&snapshots) {
-        Some(s) => (
-            s.request["operation"].clone(),
-            s.attempts.last().ok_or(Failure::Integrity)?["attempt"].clone(),
-        ),
-        None => (
-            json!(format!("infra-operation-{}", super::session::fresh()?)),
-            json!(super::session::fresh()?),
-        ),
-    };
-    let owner_id = match &owner {
-        Some(owner) => owner["owner"].clone(),
-        None => json!(super::session::fresh()?),
-    };
-    let mut declared = Vec::new();
-    for m in &context.selected.declaration.members {
-        let mut member = context.widest_member(&m.machine)?;
-        member["node_uid"] = Value::Null;
-        declared.push(member);
-    }
-    let participants = match &owner {
-        Some(o) => o["participants_sha256"].clone(),
-        None => json!(super::participants(&json!(declared))?),
-    };
     let mut summaries: Vec<_> = snapshots.iter().map(report::summary).collect();
     summaries.sort_by(|a, b| {
         b["created_ms"]
@@ -926,19 +589,11 @@ async fn observe(
         let subject = snapshot
             .observations
             .iter()
-            .find_map(|o| {
-                let key = match o["event"]["type"].as_str()? {
-                    "issuer-recipe" => "issuer",
-                    "certificate-recipe" => "certificate",
-                    "server-join-recipe" | "agent-join-recipe" => "member",
-                    _ => return None,
-                };
-                let subject = &o["event"]["recipe"][key];
-                Some(if key == "member" {
-                    subject["member"].clone()
-                } else {
-                    subject.clone()
-                })
+            .find_map(|o| match o["event"]["type"].as_str()? {
+                "server-join-recipe" | "agent-join-recipe" => {
+                    Some(o["event"]["recipe"]["member"]["member"].clone())
+                }
+                _ => None,
             })
             .unwrap_or(Value::Null);
         let key = (action, canonical(&subject)?);
@@ -960,20 +615,14 @@ async fn observe(
                 "first-server"
             }
             "prepare-state"
-                if snapshot.request["consumer"]["action"] == "supply-initial-server" =>
+                if snapshot.request["schema"] == 3
+                    || snapshot.request["consumer"]["action"] == "supply-initial-server" =>
             {
                 "first-server"
             }
             "join-server" => "servers",
             "join-agent" => "agents",
             "reconcile-network" => "network",
-            "reconcile-ingress" => "ingress",
-            "reconcile-cert-manager" => "cert-manager",
-            "reconcile-issuer" => "issuers",
-            "reconcile-certificate" => "certificates",
-            "prepare-node-registry" | "configure-node-registries" => "node-registries",
-            "reconcile-registry-replication" => "registry-replication",
-            a if a.starts_with("reconcile-registry-") => "registry",
             _ => continue,
         };
         stages.push(json!({"stage":stage,"action":action,"subject":subject,"operation":snapshot.request["operation"],"outcome":report::summary(snapshot)["outcome"],
@@ -982,114 +631,95 @@ async fn observe(
     preview["recorded"] = json!({"operations":summaries,"stages":stages,
         "owner":owner.as_ref().map(|o| &o["owner"]),"cluster":owner.as_ref().map(|o| &o["cluster"]),
         "members":owner.as_ref().map(|o| &o["members"])});
-    let mut live = Vec::new();
-    let mut complete = true;
-    for (i, m) in context.selected.declaration.members.iter().enumerate() {
-        let single = rpc::Context::new(
-            context.project,
-            issuer::duplicate(&context.policy)?,
-            context.scope["target"].as_str().ok_or(Failure::Integrity)?,
-        )?;
-        let mut row = json!({"member":m.name,"machine":m.machine,"state":"unreachable","owner":null,
-            "active_attempt":null,"identity":null,"failure":null,"completion_unknown":false,"cleanup_unknown":false});
-        let recipient = match &owner {
-            Some(owner) => owner["members"]
-                .as_array()
-                .and_then(|members| members.iter().find(|member| member["machine"] == m.machine))
-                .cloned(),
-            None => {
-                let end =
-                    Instant::now() + Duration::from_secs(single.selected.step_timeout.seconds);
-                match single.connect_bootstrap(&m.machine, end, None).await {
-                    Ok(connection) => {
-                        let member = single.member(&m.machine, &connection, Value::Null);
-                        let closed = connection.close_observation().await;
-                        if closed.failure.is_none()
-                            && !closed.possible_staging_residue
-                            && !closed.unresolved_input
-                        {
-                            member.ok()
-                        } else {
-                            row["cleanup_unknown"] = json!(true);
-                            None
-                        }
-                    }
-                    Err(failed) => {
-                        row["cleanup_unknown"] =
-                            json!(failed.possible_staging_residue || failed.unresolved_input);
-                        None
-                    }
-                }
-            }
-        };
-        let Some(recipient) = recipient else {
-            if owner.is_some() {
-                row["state"] = json!("refused");
-            }
-            row["failure"] = json!(if owner.is_some() {
-                "ownership"
-            } else {
-                "transport"
-            });
-            complete = false;
-            live.push(row);
-            continue;
-        };
-        let binding = json!({"scope":context.scope,"owner":owner_id,"operation":operation,"attempt":attempt,
-            "step":1,"dispatch":super::session::fresh()?,"recipient":recipient,"receiver_generation":0,
-            "request_sha256":projection_hash,"participants_sha256":participants,"fingerprints":single.fingerprints});
-        for subject in ["owner", "identity"] {
-            let mut binding = binding.clone();
-            binding["dispatch"] = json!(super::session::fresh()?);
-            let observed = single
-                .invoke(
-                    &binding,
-                    "inspect",
-                    json!({"subject":subject,"dispatch":null,"resource":null}),
-                    Instant::now() + Duration::from_secs(single.selected.step_timeout.seconds),
-                )
-                .await;
-            row["cleanup_unknown"] = json!(
-                observed.transport["input_released"] != true
-                    || observed.transport["staging_cleanup"] != "clean"
-            );
-            if let Some(failure) = observed.failure {
-                row["failure"] = json!(failure.name());
-                complete = false;
-                break;
-            }
-            let reply = observed.response.ok_or(Failure::Integrity)?;
-            match (subject, reply["status"].as_str()) {
-                ("owner", Some("absent")) => {
-                    row["state"] = json!("unclaimed");
-                    break;
-                }
-                ("owner", Some("ok")) => {
-                    row["state"] = json!("claimed");
-                    row["owner"] = reply["data"]["claim"]["owner"].clone();
-                    row["active_attempt"] = reply["data"]["claim"]["active_attempt"].clone();
-                }
-                ("identity", Some("ok")) => row["identity"] = reply["data"]["identity"].clone(),
-                _ => {
-                    if subject == "owner" {
-                        row["state"] = json!(if reply["status"] == "busy" {
-                            "busy"
-                        } else {
-                            "refused"
-                        });
-                    }
-                    row["failure"] = reply["data"]["failure"].clone();
-                    complete = false;
-                    break;
-                }
-            }
+    let recorded_members = owner.as_ref().map(|o| &o["members"]);
+    let mut members = Vec::new();
+    for declared in context.members()?.as_array().ok_or(Failure::Integrity)? {
+        let mut row = declared.clone();
+        if let Some(found) = recorded_members
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.iter().find(|r| r["member"] == declared["member"]))
+        {
+            row["node_uid"] = found["node_uid"].clone();
         }
-        debug_assert_eq!(live.len(), i);
-        live.push(row);
+        members.push(row);
     }
+    let recorded_owner = owner.as_ref().map_or(Value::Null, |o| o["owner"].clone());
+    let recorded_cluster = owner.as_ref().map_or(Value::Null, |o| o["cluster"].clone());
+    let mut observed = Vec::new();
+    for member in &members {
+        observed.push(
+            live_facts(context, member, &recorded_owner, &recorded_cluster)
+                .await
+                .unwrap_or_else(|failure| json!({"failure": failure.name()})),
+        );
+    }
+    let live = crate::k3s::convergence::live(&json!({"scope": context.scope,
+        "owner": recorded_owner, "cluster": recorded_cluster, "members": members,
+        "observed": observed}));
+    let complete = live["complete"] == true;
+    let live = live["live"].clone();
     preview["observed"] = json!(true);
     preview["live"] = json!(live);
     Ok((preview, complete))
+}
+
+async fn live_facts(
+    context: &controller::Context<'_>,
+    member: &Value,
+    owner: &Value,
+    cluster: &Value,
+) -> Result<Value> {
+    use crate::k3s::host::procedures::access::{self, IdentityRead};
+    let machine = member["machine"].as_str().ok_or(Failure::Integrity)?;
+    let node = member["member"].as_str().ok_or(Failure::Integrity)?;
+    let server = member["role"] == "server";
+    let input = super::provision::inspect_input(context, machine, Vec::new())?;
+    let mut host = context.host(machine, context.procedure_deadline())?;
+    let ours = |facts: &inspect::HostFacts| {
+        !cluster.is_null()
+            && facts
+                .claim
+                .as_ref()
+                .is_some_and(|c| c.scope == context.scope && *owner == c.owner.as_str())
+    };
+    let observed = access::observe_member(&mut host, &input, |facts| {
+        match (
+            ours(facts) && facts.lock == inspect::LockFact::Free,
+            owner.as_str(),
+        ) {
+            (true, Some(owner)) if server => IdentityRead::Server {
+                owner: owner.to_owned(),
+                node: node.to_owned(),
+            },
+            (true, _) if !server => IdentityRead::Agent {
+                node: node.to_owned(),
+            },
+            _ => IdentityRead::None,
+        }
+    })
+    .await
+    .map_err(|failure| super::session::host_failure(&failure).0)?;
+    let facts = &observed.facts;
+    let lock = match facts.lock {
+        inspect::LockFact::Absent => "absent",
+        inspect::LockFact::Free => "free",
+        inspect::LockFact::Held => "held",
+    };
+    let claim = facts
+        .claim
+        .as_ref()
+        .map(|c| json!({"scope": c.scope, "owner": c.owner, "member": null}));
+    let identity = match &observed.identity {
+        Some(Ok(identity)) => json!({"ca_sha256": identity.ca_sha256,
+            "namespace_uid": identity.namespace_uid, "node_uid": identity.node_uid}),
+        Some(Err(failure)) => json!({"failure": super::session::host_failure(failure).0.name()}),
+        None if ours(facts) && facts.lock == inspect::LockFact::Absent => {
+            json!({"failure": Failure::Ownership.name()})
+        }
+        None => Value::Null,
+    };
+    Ok(json!({"lock": lock, "claim": claim,
+        "foreign": super::bootstrap::foreign_installation(facts), "identity": identity}))
 }
 
 pub(in crate::k3s) fn interrupt(stop: &CancellationToken, active: &CancellationToken) -> bool {
@@ -1103,17 +733,16 @@ pub(in crate::k3s) fn interrupt(stop: &CancellationToken, active: &CancellationT
 }
 
 async fn invoke(
-    context: &rpc::Context<'_>,
+    context: &controller::Context<'_>,
     stage: &Stage,
     call: Call,
 ) -> super::ExecutionResult<Option<Snapshot>> {
     let project = context.project;
     let target = context.scope["target"].as_str().ok_or(Failure::Integrity)?;
-    let mut policy = issuer::duplicate(&context.policy)?;
+    let mut policy = super::duplicate(&context.policy)?;
     policy.deadline =
         Instant::now() + Duration::from_secs(context.selected.operation_timeout.seconds);
     let first = &context.selected.declaration.members[0].machine;
-    let subject = stage.subject.as_deref().unwrap_or("");
     Ok(Some(match call.action {
         "prepare_hosts" => Box::pin(super::prepare_hosts(project, policy, target)).await?,
         "prepare_initial_input" => {
@@ -1148,65 +777,7 @@ async fn invoke(
             ))
             .await?
         }
-        "rebind_declaration" => {
-            Box::pin(super::member::rebind_declaration(project, policy, target)).await?
-        }
         "reconcile_network" => Box::pin(super::reconcile_network(project, policy, target)).await?,
-        "reconcile_ingress" => Box::pin(super::reconcile_ingress(project, policy, target)).await?,
-        "reconcile_cert_manager" => {
-            Box::pin(super::reconcile_cert_manager(project, policy, target)).await?
-        }
-        "reconcile_issuer" => {
-            Box::pin(super::reconcile_issuer(project, policy, target, subject)).await?
-        }
-        "reconcile_certificate" => {
-            Box::pin(super::reconcile_certificate(
-                project, policy, target, subject,
-            ))
-            .await?
-        }
-        "reconcile_registry_storage" => {
-            Box::pin(super::reconcile_registry_storage(project, policy, target)).await?
-        }
-        "reconcile_registry_service" => {
-            Box::pin(super::reconcile_registry_service(project, policy, target)).await?
-        }
-        "reconcile_registry_endpoint" => {
-            Box::pin(super::reconcile_registry_endpoint(project, policy, target)).await?
-        }
-        "reconcile_registry_auth" => {
-            Box::pin(super::reconcile_registry_auth(project, policy, target)).await?
-        }
-        "reconcile_registry_token" => {
-            Box::pin(super::reconcile_registry_token(project, policy, target)).await?
-        }
-        "reconcile_registry_replication" => {
-            Box::pin(super::reconcile_registry_replication(
-                project, policy, target,
-            ))
-            .await?
-        }
-        "reconcile_registry_principals" => {
-            Box::pin(super::reconcile_registry_principals(
-                project, policy, target,
-            ))
-            .await?
-        }
-        "change_registry_principal" => {
-            Box::pin(super::change_registry_principal(
-                project, policy, target, subject,
-            ))
-            .await?
-        }
-        "change_node_registry" => {
-            return Box::pin(super::change_node_registry(
-                project, policy, target, subject,
-            ))
-            .await;
-        }
-        "node_registries" => {
-            return Box::pin(super::node_registries(project, policy, target)).await;
-        }
         _ => return Err(Failure::Capability.into()),
     }))
 }
@@ -1246,83 +817,156 @@ fn call_readiness(snapshot: &Snapshot) -> Result<Value> {
     Ok(readiness)
 }
 
-fn token_stage(snapshot: &Snapshot) -> Option<&str> {
-    snapshot
-        .observations
-        .iter()
-        .find(|o| o["event"]["type"] == "registry-token-recipe")?["event"]["recipe"]["stage"]
-        .as_str()
-}
-
 fn reached(call: Call, snapshot: Option<&Snapshot>, readiness: &Value) -> bool {
-    let observed = |kind| {
-        snapshot.is_some_and(|s| {
-            s.observations.iter().any(|o| {
-                o["source"]["kind"] == "receiver"
-                    && o["event"]["type"] == kind
-                    && !o["event"]["services"].is_null()
-            })
-        })
-    };
     match call.ceiling {
         Ceiling::None => {
             call.action != "create_first_server"
                 || ["api", "quorum", "nodes"]
                     .iter()
                     .all(|k| readiness[k] == "ready")
-        }
-        Ceiling::Network => {
-            observed("network-observation")
-                && readiness["services"] == "unobserved"
-                && readiness["storage"] == "unobserved"
-        }
-        Ceiling::ServiceUnobserved => {
-            readiness["services"] == "unobserved"
-                && observed(match call.action {
-                    "reconcile_ingress" => "ingress-observation",
-                    "reconcile_cert_manager" => "cert-manager-observation",
-                    _ => "issuer-observation",
+                || snapshot.is_some_and(|s| {
+                    s.request["schema"] == 3
+                        && report::summary(s)["outcome"] == "succeeded"
+                        && s.observations
+                            .iter()
+                            .rev()
+                            .find(|o| o["event"]["type"] == "lifecycle-installation")
+                            .is_some_and(|o| o["event"]["class"] == "owned")
                 })
         }
-        Ceiling::Certificate => readiness["services"] == "ready",
-        Ceiling::RegistryService => readiness["services"] == "ready",
-        Ceiling::Replication => readiness["services"] == "ready" && readiness["storage"] == "ready",
-        Ceiling::Publication => {
-            readiness["services"] == "ready" && readiness["publication"] == "unobserved"
-        }
-        Ceiling::Grants => {
-            readiness["services"] == "ready"
-                && readiness["publication"] == "unobserved"
-                && snapshot.is_some_and(|s| token_stage(s) == Some("observe"))
-        }
-        Ceiling::Switch => snapshot
-            .is_some_and(|s| matches!(token_stage(s), Some("switch" | "principals" | "observe"))),
+        Ceiling::Network => readiness["services"] == "ready" && readiness["storage"] == "ready",
     }
 }
 
 fn recovery(
     failure: Failure,
-    unknown: bool,
-    action: Option<&str>,
+    interrupted: bool,
     operation: Value,
-    credential: Option<&str>,
     full: bool,
     settled: bool,
+    detail: Option<&str>,
+    subject: Value,
 ) -> Value {
-    let choice = if unknown {
-        if action == Some("prepare-state") && operation.is_string() {
-            "resume"
-        } else {
-            "operator-recovery"
+    if interrupted || (failure == Failure::Busy && detail == Some("writer")) {
+        return json!({"choice":"rerun","operation":operation,"subject":subject});
+    }
+    if failure == Failure::Readiness && detail == Some("service") {
+        return json!({"choice":"operator-recovery","operation":operation,"subject":subject});
+    }
+    if failure == Failure::Ownership && settled && detail == Some("foreign") {
+        return json!({"choice":"recreate","operation":null,"subject":subject});
+    }
+    if (failure == Failure::Ownership && !settled) || full {
+        return json!({"choice":"operator-recovery","operation":operation,"subject":null});
+    }
+    json!({"choice":"rerun","operation":operation,"subject":null})
+}
+
+fn interrupted_by(failure: &super::ExecutionFailure) -> bool {
+    failure.failure == Failure::Transport
+        || failure.snapshot.as_deref().is_some_and(|s| {
+            s.observations
+                .iter()
+                .any(|o| o["event"]["type"] == "failure" && o["event"]["outcome"] == "interrupted")
+        })
+}
+
+fn foreign_member(
+    action: &str,
+    snapshot: Option<&Snapshot>,
+    detail: Option<&str>,
+    unknown: bool,
+) -> Option<Value> {
+    if action != "prepare_hosts" || unknown || detail.is_some_and(|d| d != "foreign") {
+        return None;
+    }
+    snapshot?
+        .observations
+        .iter()
+        .find_map(|o| failed_check(o, "foreign-installation"))
+}
+
+fn blocked_inspection(observation: &Value) -> bool {
+    let event = &observation["event"];
+    let inspection = event["type"] == "bootstrap-host"
+        || (event["type"] == "host" && event["procedure"] == "inspect-host");
+    inspection
+        && event["facts"]["checks"]
+            .as_array()
+            .is_some_and(|checks| checks.iter().any(|c| c["status"] != "pass"))
+}
+
+fn failed_check(observation: &Value, check: &str) -> Option<Value> {
+    let event = &observation["event"];
+    let inspection = event["type"] == "bootstrap-host"
+        || (event["type"] == "host" && event["procedure"] == "inspect-host");
+    let failed = inspection
+        && event["facts"]["checks"].as_array().is_some_and(|checks| {
+            checks
+                .iter()
+                .any(|c| c["check"] == check && c["status"] == "fail")
+        });
+    failed.then(|| event["member"]["member"].clone())
+}
+
+fn failed_step_member(snapshot: &Snapshot, procedure: Option<&str>) -> Option<Value> {
+    snapshot.observations.iter().find_map(|o| {
+        if o["event"]["type"] != "failure" || o["step"].is_null() {
+            return None;
         }
-    } else if credential.is_some() {
-        "credential-change"
-    } else if (failure == Failure::Ownership && !settled) || full {
-        "operator-recovery"
-    } else {
-        "rerun"
-    };
-    json!({"choice":choice,"operation":operation,"subject":credential})
+        let step = snapshot.steps.iter().find(|s| s["step"] == o["step"])?;
+        let matches = procedure.is_none_or(|p| step["action"] == format!("host:{p}").as_str());
+        matches.then(|| step["recipient"]["member"].clone())
+    })
+}
+
+fn cache_member(
+    action: &str,
+    snapshot: Option<&Snapshot>,
+    detail: Option<&str>,
+    unknown: bool,
+) -> Option<Value> {
+    if action != "prepare_hosts" || unknown {
+        return None;
+    }
+    let snapshot = snapshot?;
+    if snapshot.request["schema"] == 3 {
+        return match detail {
+            Some("bootstrap-cache") => snapshot
+                .observations
+                .iter()
+                .find_map(|o| failed_check(o, "bootstrap-cache")),
+            Some("tools") => snapshot
+                .observations
+                .iter()
+                .find_map(|o| failed_check(o, "tools")),
+            Some("asset") => failed_step_member(snapshot, Some("place-images")),
+            None if report::summary(snapshot)["failure"] == "readiness"
+                && !snapshot.observations.iter().any(blocked_inspection) =>
+            {
+                failed_step_member(snapshot, Some("inspect-host"))
+            }
+            _ => None,
+        };
+    }
+    match detail? {
+        "bootstrap-cache" => snapshot
+            .observations
+            .iter()
+            .find_map(|o| failed_check(o, "bootstrap-cache")),
+        "asset" => snapshot.steps.iter().find_map(|step| {
+            let failed = step["action"] == "bootstrap:copy-asset"
+                && snapshot.observations.iter().any(|o| {
+                    o["step"] == step["step"]
+                        && o["dispatch"] == step["dispatch"]
+                        && o["event"]["type"] == "receiver"
+                        && o["event"]["receipt"]["outcome"] == "failed"
+                        && o["event"]["receipt"]["failure"] == "integrity"
+                });
+            failed.then(|| step["recipient"]["member"].clone())
+        }),
+        _ => None,
+    }
 }
 
 pub(super) fn recorded_failure(value: &Value) -> Failure {
@@ -1346,42 +990,6 @@ pub(super) fn recorded_failure(value: &Value) -> Failure {
     .into_iter()
     .find(|f| value == f.name())
     .unwrap_or(Failure::Integrity)
-}
-
-fn changed_registry(context: &rpc::Context<'_>, known: &[Snapshot]) -> Result<Option<String>> {
-    let owner = &known.last().ok_or(Failure::Integrity)?.owner;
-    let inputs = super::node_registry::inputs(context, known, owner, &[])?;
-    let completed =
-        super::node_registry::configured(known, &|s| report::summary(s)["outcome"] == "succeeded");
-    for (member, entries) in inputs.entries {
-        let mut prior: Vec<_> = known
-            .iter()
-            .filter_map(|s| {
-                let recipe = &s
-                    .observations
-                    .iter()
-                    .find(|o| o["event"]["type"] == "restart-recipe")?["event"]["recipe"];
-                (recipe["member"]["member"] == member
-                    && recipe["plan_sha256"]
-                        .as_str()
-                        .is_some_and(|p| completed.contains(p)))
-                .then_some((s, recipe))
-            })
-            .collect();
-        prior.sort_by(|a, b| record_order(a.0, b.0));
-        if let Some((_, recipe)) = prior.first() {
-            for entry in entries.as_array().ok_or(Failure::Integrity)? {
-                if !recipe["registries"]
-                    .as_array()
-                    .ok_or(Failure::Integrity)?
-                    .contains(entry)
-                {
-                    return Ok(entry["registry"].as_str().map(str::to_owned));
-                }
-            }
-        }
-    }
-    Ok(None)
 }
 
 fn settling_retry(
@@ -1411,172 +1019,15 @@ fn wait_end(
 }
 
 pub(super) fn selected_plan(
-    context: &rpc::Context<'_>,
-    action: &str,
-    consumer: Option<&str>,
-) -> Result<Value> {
-    preview(context, action, consumer)
-}
-
-pub(super) async fn selected_observe(
-    context: &rpc::Context<'_>,
-    plan: Value,
-) -> super::ExecutionResult<(Value, bool)> {
-    observe(context, plan).await
-}
-
-pub(super) fn workflow(
-    context: &rpc::Context<'_>,
+    context: &controller::Context<'_>,
     action: &str,
     member: Option<&str>,
 ) -> Result<Value> {
-    let mut wave = Vec::new();
-    for stage in stages(context, action, member)? {
-        let hosts: Vec<&str> = stage
-            .members
-            .iter()
-            .map(|&i| context.selected.declaration.members[i].machine.as_str())
-            .collect();
-        for call in stage.calls() {
-            wave.push(json!({"action": call.action, "hosts": hosts}));
-        }
-    }
-    Ok(json!({"waves": [wave]}))
-}
-
-pub(super) async fn selected_run(
-    context: &rpc::Context<'_>,
-    action: &str,
-    consumer: Option<&str>,
-    stop: CancellationToken,
-) -> Result<(Value, bool)> {
-    let selected = stages(context, action, consumer)?;
-    execute_calls(context, action, stop, selected, |stage, call| async move {
-        invoke(context, &stage, call).await
-    })
-    .await
-}
-
-pub(super) async fn replace_sequence(
-    context: &rpc::Context<'_>,
-    member: &str,
-    approve: &str,
-    stop: CancellationToken,
-) -> Result<(Value, bool)> {
-    let (owner, previous) = records(context).await.map_err(|e| e.failure)?;
-    let owner = owner.ok_or(Failure::Ownership)?;
-    let position = super::member::position(context, &previous, &owner, member)?;
-    let target = context.selected.declaration;
-    let index = target
-        .members
-        .iter()
-        .position(|m| m.name == member)
-        .ok_or(Failure::Configuration)?;
-    let all: Vec<usize> = (0..target.members.len()).collect();
-    let mut selected = Vec::new();
-    let mut add = |name, members| {
-        selected.push(Stage {
-            name,
-            subject: Some(member.to_owned()),
-            members,
-        })
-    };
-    if position.begun.is_none() {
-        add("replace-begin", all.clone());
-    }
-    if !position.prepared {
-        add("replace-hosts", vec![index]);
-    }
-    if position.joined.is_none() {
-        if !target.node_registries.is_empty() {
-            add("replace-supply", vec![index]);
-        }
-        add("replace-join", vec![index]);
-    }
-    let mut stages: Vec<Stage> = stages(context, "reconcile", None)?;
-    if let Some(joined) = position.joined {
-        let mut after: Vec<&Snapshot> = previous
-            .iter()
-            .filter(|s| {
-                s.request["sequence"].as_u64() > Some(joined)
-                    && report::summary(s)["outcome"] == "succeeded"
-            })
-            .collect();
-        after.sort_by_key(|s| s.request["sequence"].as_u64());
-        let mut next = 0;
-        let mut done = 0;
-        'stages: for stage in &stages {
-            for call in stage.calls() {
-                let action = call.action.replace('_', "-");
-                match after[next..]
-                    .iter()
-                    .position(|s| s.request["action"] == action.as_str())
-                {
-                    Some(found) => next += found + 1,
-                    None => break 'stages,
-                }
-            }
-            done += 1;
-        }
-        stages.drain(..done);
-    }
-    selected.extend(stages);
-    selected.push(Stage {
-        name: "replace-complete",
-        subject: Some(member.to_owned()),
-        members: all,
-    });
-    let project = context.project;
-    let name = context.scope["target"].as_str().ok_or(Failure::Integrity)?;
-    execute_calls(
-        context,
-        "node-replace",
-        stop,
-        selected,
-        |stage, call| async move {
-            let mut policy = issuer::duplicate(&context.policy)?;
-            policy.deadline =
-                Instant::now() + Duration::from_secs(context.selected.operation_timeout.seconds);
-            match call.action {
-                "replace_begin" => Ok(Some(
-                    Box::pin(super::member::replacement_begin(
-                        project, policy, name, member, approve,
-                    ))
-                    .await?,
-                )),
-                "prepare_replacement_host" => Ok(Some(
-                    Box::pin(super::bootstrap::prepare_replacement(
-                        project, policy, name, member,
-                    ))
-                    .await?,
-                )),
-                "supply_replacement" => {
-                    Box::pin(super::node_registry::supply_replacement(
-                        project, policy, name, member,
-                    ))
-                    .await
-                }
-                "join_replacement" => Ok(Some(
-                    Box::pin(super::member::join_replacement(
-                        project, policy, name, member,
-                    ))
-                    .await?,
-                )),
-                "replace_complete" => Ok(Some(
-                    Box::pin(super::member::replacement_complete(
-                        project, policy, name, member,
-                    ))
-                    .await?,
-                )),
-                _ => invoke(context, &stage, call).await,
-            }
-        },
-    )
-    .await
+    preview(context, action, member)
 }
 
 async fn execute(
-    context: &rpc::Context<'_>,
+    context: &controller::Context<'_>,
     action: &str,
     stop: CancellationToken,
 ) -> Result<(Value, bool)> {
@@ -1588,10 +1039,10 @@ async fn execute(
 }
 
 async fn execute_calls<F, Fut>(
-    context: &rpc::Context<'_>,
+    context: &controller::Context<'_>,
     action: &str,
     stop: CancellationToken,
-    mut selected: Vec<Stage>,
+    selected: Vec<Stage>,
     mut invoke: F,
 ) -> Result<(Value, bool)>
 where
@@ -1610,17 +1061,23 @@ where
         "members":intended["members"],"stages_requested":selected.iter().map(|s| json!({"stage":s.public_name(),"subject":s.subject})).collect::<Vec<_>>(),
         "resources":intended["stages"].as_array().ok_or(Failure::Integrity)?.iter().flat_map(|s| s["resources"].as_array().into_iter().flatten().cloned()).collect::<Vec<_>>(),
         "stages":rows,"operations":[],"recorded":0,"possibly_recorded":[],"outcome":"succeeded","failure":null,"detail":null,
-        "completion_unknown":false,"cleanup_unknown":false,"stopped":null,"truncated":false,
+        "stopped":null,"truncated":false,
         "recovery":{"choice":"none","operation":null,"subject":null}});
-    report::render(&output, false)?;
+    if action == "create" {
+        output["recreate"] = Value::Null;
+    }
+    let bound = if action == "create" {
+        report::CONVERGENCE_BOUND
+    } else {
+        report::BOUND
+    };
+    report::render_within(&output, false, bound)?;
     let initial = records(context).await;
     let (owner, previous) = match initial {
         Ok(records) => records,
         Err(failure) => {
             output["outcome"] = json!("refused");
             output["failure"] = json!(failure.failure.name());
-            output["completion_unknown"] = json!(failure.completion_unknown);
-            output["cleanup_unknown"] = json!(failure.cleanup_unknown);
             output["stopped"] = json!({"stage":selected.first().map(Stage::public_name),"subject":selected.first().and_then(|s|s.subject.as_ref())});
             if !selected.is_empty() {
                 output["stages"][0]["outcome"] = json!("refused");
@@ -1628,12 +1085,12 @@ where
             }
             output["recovery"] = recovery(
                 failure.failure,
-                failure.completion_unknown || failure.cleanup_unknown,
-                None,
+                interrupted_by(&failure),
                 Value::Null,
-                None,
                 false,
                 false,
+                failure.detail,
+                Value::Null,
             );
             return Ok((output, false));
         }
@@ -1650,59 +1107,7 @@ where
         output["recovery"] = json!({"choice":"create","operation":null,"subject":null});
         return Ok((output, false));
     }
-    if action == "create" && owner.as_ref().is_some_and(|o| o["maintained"] == true) {
-        output["outcome"] = json!("refused");
-        output["failure"] = json!("configuration");
-        output["detail"] = json!("maintained");
-        output["stopped"] =
-            json!({"stage":selected.first().map(Stage::public_name),"subject":null});
-        if !selected.is_empty() {
-            output["stages"][0]["outcome"] = json!("refused");
-            output["stages"][0]["failure"] = json!("configuration");
-            output["stages"][0]["detail"] = json!("maintained");
-        }
-        output["recovery"] = json!({"choice":"rerun","operation":null,"subject":null});
-        return Ok((output, false));
-    }
     if let Some(owner) = owner.as_ref().filter(|o| !o["cluster"].is_null()) {
-        if action == "reconcile"
-            && owner["fingerprints"]["config_sha256"] != context.owner_fingerprints["config_sha256"]
-        {
-            if super::member::deleted_agents(context, &previous, owner)
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                let stage = Stage {
-                    name: "declaration",
-                    subject: None,
-                    members: Vec::new(),
-                };
-                output["stages"]
-                    .as_array_mut()
-                    .ok_or(Failure::Integrity)?
-                    .insert(0, row(&stage));
-                output["stages_requested"]
-                    .as_array_mut()
-                    .ok_or(Failure::Integrity)?
-                    .insert(0, json!({"stage":stage.public_name(),"subject":null}));
-                selected.insert(0, stage);
-            } else if let Some(member) = super::member::transition_of(context, &previous, owner)
-                .ok()
-                .flatten()
-            {
-                output["outcome"] = json!("refused");
-                output["failure"] = json!("configuration");
-                output["stopped"] =
-                    json!({"stage":selected.first().map(Stage::public_name),"subject":null});
-                if !selected.is_empty() {
-                    output["stages"][0]["outcome"] = json!("refused");
-                    output["stages"][0]["failure"] = json!("configuration");
-                }
-                output["recovery"] = json!({"choice":"replace","operation":null,"subject":member});
-                return Ok((output, false));
-            }
-        }
         let removed: Vec<Value> = owner["removed"]
             .as_array()
             .into_iter()
@@ -1724,7 +1129,8 @@ where
     let input_needed = owner.as_ref().is_none_or(|o| o["cluster"].is_null())
         && !previous.iter().any(|s| {
             s.request["action"] == "prepare-state"
-                && s.request["consumer"]["action"] == "supply-initial-server"
+                && (s.request["schema"] == 3
+                    || s.request["consumer"]["action"] == "supply-initial-server")
                 && report::summary(s)["outcome"] == "succeeded"
         });
     let mut operations = 0u64;
@@ -1754,8 +1160,7 @@ where
             output["stages"][0]["failure"] = json!("bound");
             output["stages"][0]["detail"] = json!("store-full");
         }
-        output["recovery"] = json!({"choice":"rerun","operation":null,
-            "subject":format!("k3s plan {target} --action operation-prune --observe")});
+        output["recovery"] = json!({"choice":"recreate","operation":null,"subject":null});
         return Ok((output, false));
     }
     let deadline = context.policy.deadline;
@@ -1764,6 +1169,7 @@ where
     let mut publications = std::collections::BTreeSet::new();
     for (index, stage) in selected.iter().enumerate() {
         let mut call_number = 0;
+        let mut stopped_subject = Value::Null;
         for call in stage.calls() {
             if call.action == "prepare_initial_input" && !input_needed {
                 continue;
@@ -1782,10 +1188,10 @@ where
                         json!(if stopped { "cancelled" } else { "waiting" });
                     output["failure"] = json!(failure.name());
                     output["recovery"] =
-                        recovery(failure, false, None, Value::Null, None, false, false);
+                        recovery(failure, false, Value::Null, false, false, None, Value::Null);
                     break;
                 }
-                let receipts = Receipts::default();
+                let receipts = Receipts::within(bound);
                 let result = RECEIPTS
                     .scope(receipts.clone(), invoke(stage.clone(), call))
                     .await;
@@ -1805,9 +1211,7 @@ where
                 call_number += 1;
                 let mut evidence = Vec::new();
                 let mut unknown = result.is_ok() && returned.is_some() && snapshot.is_none();
-                let mut cleanup = false;
                 let mut settled_failure = None;
-                let mut last_action = None;
                 let mut last_operation = Value::Null;
                 let mut last_readiness = Value::Null;
                 let member_action = match stage.name {
@@ -1815,7 +1219,6 @@ where
                     "first-server" => "create-server",
                     "servers" => "join-server",
                     "agents" => "join-agent",
-                    "node-registries" | "node-registry-change" => "configure-node-registries",
                     _ => "",
                 };
                 let mut member_evidence = Vec::new();
@@ -1828,11 +1231,6 @@ where
                     require(publications.len() <= 1024, Failure::Bound)?;
                     last_operation = facts["operation"].clone();
                     last_readiness = facts["readiness"].clone();
-                    last_action = summary
-                        .as_ref()
-                        .and_then(|s| s["action"].as_str())
-                        .or((call.action == "prepare_initial_input").then_some("prepare-state"))
-                        .map(str::to_owned);
                     if !output["stages"][index]["operations"]
                         .as_array()
                         .ok_or(Failure::Integrity)?
@@ -1863,8 +1261,7 @@ where
                         if matches!(facts["outcome"].as_str(), Some("failed" | "cancelled")) {
                             settled_failure = Some(recorded_failure(&summary["failure"]));
                         }
-                        unknown |= summary["completion_unknown"] == true;
-                        cleanup |= summary["cleanup_unknown"] == true;
+                        unknown |= summary["outcome"] == "interrupted";
                         if facts["publication"] == "durable" {
                             let position = match operation_positions.get(&operation) {
                                 Some(&position) => position,
@@ -1890,10 +1287,9 @@ where
                     .unwrap_or(last_readiness);
                 let failure = result.as_ref().err().map(|e| e.failure).or(settled_failure);
                 let detail = result.as_ref().err().and_then(|e| e.detail);
-                unknown |= result.as_ref().err().is_some_and(|e| e.completion_unknown);
-                cleanup |= result.as_ref().err().is_some_and(|e| e.cleanup_unknown);
-                let call_outcome = if unknown || cleanup {
-                    "unknown"
+                unknown |= result.as_ref().err().is_some_and(interrupted_by);
+                let call_outcome = if unknown {
+                    "interrupted"
                 } else if failure == Some(Failure::Cancelled) {
                     "cancelled"
                 } else if failure.is_some() {
@@ -1903,12 +1299,9 @@ where
                 };
                 output["stages"][index]["calls"].as_array_mut().ok_or(Failure::Integrity)?.push(json!({"call":call_number,
                     "action":call.action,"outcome":call_outcome,"failure":failure.map(Failure::name),"detail":detail,
-                    "completion_unknown":unknown,"cleanup_unknown":cleanup,"evidence":evidence}));
+                    "evidence":evidence}));
                 output["stages"][index]["readiness"] = readiness.clone();
                 output["recorded"] = json!(operation_positions.len());
-                output["completion_unknown"] =
-                    json!(output["completion_unknown"] == true || unknown);
-                output["cleanup_unknown"] = json!(output["cleanup_unknown"] == true || cleanup);
                 let latest_operation = snapshot
                     .map(|s| s.request["operation"].clone())
                     .unwrap_or(last_operation);
@@ -1942,103 +1335,74 @@ where
                     if let Some((outcome, operation)) = observed {
                         output["stages"][index]["members"][row]["outcome"] = outcome;
                         output["stages"][index]["members"][row]["operation"] = operation;
-                    } else if result.is_ok()
-                        && !unknown
-                        && !cleanup
-                        && failure.is_none()
-                        && call.action == "node_registries"
-                    {
-                        output["stages"][index]["members"][row]["outcome"] = json!("succeeded");
                     } else if output["stages"][index]["members"][row]["outcome"] != "succeeded" {
-                        output["stages"][index]["members"][row]["outcome"] =
-                            json!(if unknown || cleanup {
-                                "unknown"
-                            } else if failure.is_some() {
-                                "refused"
-                            } else {
-                                "pending"
-                            });
+                        output["stages"][index]["members"][row]["outcome"] = json!(if unknown {
+                            "interrupted"
+                        } else if failure.is_some() {
+                            "refused"
+                        } else {
+                            "pending"
+                        });
                     }
                 }
-                let mut retry_switch = false;
                 let mut full = known.len() >= 1024;
-                let pending = if detail == Some("change_node_registry") {
-                    changed_registry(context, &known)?
-                } else {
-                    None
-                };
-                let mut credential = detail.and_then(|d| d.strip_prefix("change_node_registry "));
-                credential = credential.or(pending.as_deref());
-                if failure.is_some()
-                    && !unknown
-                    && !cleanup
-                    && snapshot.is_none()
-                    && Instant::now() < deadline
+                if failure.is_some() && !unknown && snapshot.is_none() && Instant::now() < deadline
                 {
-                    match records(context).await {
-                        Err(_) => full = true,
-                        Ok((_, history)) => {
-                            full = history.len() >= 1024;
-                            let owner = known.last().map(|s| s.owner.clone());
-                            let history = &known;
-                            let token: Vec<_> = history
-                                .iter()
-                                .filter(|s| s.request["action"] == "reconcile-registry-token")
-                                .cloned()
-                                .collect();
-                            retry_switch = call.ceiling == Ceiling::Switch
-                                && failure == Some(Failure::Readiness)
-                                && newest(&token).is_some_and(|s| {
-                                    report::summary(s)["outcome"] == "succeeded"
-                                        && matches!(token_stage(s), Some("create" | "configure"))
-                                });
-                            if call.action == "reconcile_registry_principals"
-                                && failure == Some(Failure::Ownership)
-                            {
-                                if let (Some(owner), Some(name)) = (owner, detail) {
-                                    let id = registry_auth::principal_id(name, 1);
-                                    let settled_failure = history.iter().any(|s| {
-                                        matches!(
-                                            report::summary(s)["outcome"].as_str(),
-                                            Some("failed" | "cancelled")
-                                        ) && s.request["resources"]
-                                            .as_array()
-                                            .is_some_and(|rs| rs.iter().any(|r| r["id"] == id))
-                                    });
-                                    if settled_failure
-                                        && registry_auth::current(history, &owner, name, &|s| {
-                                            report::summary(s)["outcome"] == "succeeded"
-                                        })
-                                        .is_ok_and(|v| v.is_none())
-                                    {
-                                        credential = Some(name);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    full = match records(context).await {
+                        Err(_) => true,
+                        Ok((_, history)) => history.len() >= 1024,
+                    };
                 }
-                let retry_settling = !unknown
-                    && !cleanup
-                    && settling_retry(action, call, failure, returned.is_some(), detail);
-                let retry = retry_switch || retry_settling;
-                if (failure.is_some() && !retry) || unknown || cleanup {
+                let retry_settling =
+                    !unknown && settling_retry(action, call, failure, returned.is_some(), detail);
+                let retry = retry_settling;
+                if (failure.is_some() && !retry) || unknown {
                     let failed = failure.unwrap_or(Failure::Readiness);
                     output["stages"][index]["outcome"] = json!(call_outcome);
                     output["failure"] = json!(failed.name());
                     output["detail"] = json!(detail);
+                    let subject = output["stages"][index]["members"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|m| {
+                            matches!(
+                                m["outcome"].as_str(),
+                                Some("interrupted" | "refused" | "failed")
+                            )
+                        })
+                        .map(|m| m["member"].clone())
+                        .or_else(|| stage.subject.as_ref().map(|s| json!(s)))
+                        .unwrap_or(Value::Null);
+                    let named = result
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.subject.as_ref())
+                        .map(|s| json!(s));
+                    let subject = named.unwrap_or(subject);
+                    if detail == Some("service") {
+                        stopped_subject = subject.clone();
+                    }
                     output["recovery"] = recovery(
                         failed,
-                        unknown || cleanup,
-                        last_action.as_deref(),
+                        unknown,
                         latest_operation,
-                        credential,
                         full,
                         settled_failure.is_some(),
+                        detail,
+                        subject,
                     );
+                    if let Some(member) = foreign_member(call.action, snapshot, detail, unknown) {
+                        output["recovery"] =
+                            json!({"choice":"recreate","operation":null,"subject":member});
+                    }
+                    if let Some(member) = cache_member(call.action, snapshot, detail, unknown) {
+                        output["recovery"] =
+                            json!({"choice":"provision","operation":null,"subject":member});
+                    }
                     break;
                 }
-                report::render(&output, false)?;
+                report::render_within(&output, false, bound)?;
                 let end = began + Duration::from_secs(call.seconds);
                 if !retry
                     && reached(call, snapshot, &readiness)
@@ -2055,11 +1419,11 @@ where
                     output["recovery"] = recovery(
                         Failure::Readiness,
                         false,
+                        Value::Null,
+                        false,
+                        false,
                         None,
                         Value::Null,
-                        None,
-                        false,
-                        false,
                     );
                     break;
                 }
@@ -2088,11 +1452,11 @@ where
                     output["recovery"] = recovery(
                         Failure::Readiness,
                         false,
+                        Value::Null,
+                        false,
+                        false,
                         None,
                         Value::Null,
-                        None,
-                        false,
-                        false,
                     );
                     break;
                 }
@@ -2101,7 +1465,12 @@ where
                 output["stages"][index]["failure"] = output["failure"].clone();
                 output["stages"][index]["detail"] = output["detail"].clone();
                 output["outcome"] = output["stages"][index]["outcome"].clone();
-                output["stopped"] = json!({"stage":stage.public_name(),"subject":stage.subject});
+                let subject = if stopped_subject.is_null() {
+                    json!(stage.subject)
+                } else {
+                    stopped_subject
+                };
+                output["stopped"] = json!({"stage":stage.public_name(),"subject":subject});
                 return Ok((output, false));
             }
         }
@@ -2121,6 +1490,7 @@ pub(super) struct Receipts(Arc<Mutex<ReceiptState>>);
 struct ReceiptState {
     entries: Vec<Receipt>,
     failure: Option<Failure>,
+    bound: Option<usize>,
 }
 
 struct Receipt {
@@ -2133,6 +1503,13 @@ struct Receipt {
 }
 
 impl Receipts {
+    fn within(bound: usize) -> Self {
+        Self(Arc::new(Mutex::new(ReceiptState {
+            bound: Some(bound),
+            ..Default::default()
+        })))
+    }
+
     pub(super) fn current() -> Option<Self> {
         RECEIPTS.try_with(Clone::clone).ok()
     }
@@ -2195,6 +1572,7 @@ impl Receipts {
     pub(super) fn capture(&self, snapshots: &[Snapshot]) {
         let Ok(mut state) = self.0.lock() else { return };
         let mut failure = None;
+        let bound = state.bound.unwrap_or(report::BOUND);
         for entry in &mut state.entries {
             if let Some(snapshot) = snapshots.iter().find(|s| {
                 s.request["scope"] == entry.scope
@@ -2203,7 +1581,7 @@ impl Receipts {
                         .last()
                         .is_some_and(|a| a["attempt"] == entry.attempt)
             }) {
-                match attempt_evidence(snapshot, &entry.attempt) {
+                match attempt_evidence(snapshot, &entry.attempt, bound) {
                     Ok(captured) => entry.captured = Some(captured),
                     Err(error) => failure = Some(error),
                 }
@@ -2235,7 +1613,7 @@ impl Receipts {
     }
 }
 
-fn attempt_evidence(snapshot: &Snapshot, attempt: &Value) -> Result<(Value, Value)> {
+fn attempt_evidence(snapshot: &Snapshot, attempt: &Value, bound: usize) -> Result<(Value, Value)> {
     let mut current = snapshot.clone();
     current.attempts.retain(|a| a["attempt"] == *attempt);
     current.steps.retain(|s| s["attempt"] == *attempt);
@@ -2259,32 +1637,35 @@ fn attempt_evidence(snapshot: &Snapshot, attempt: &Value) -> Result<(Value, Valu
             "source":observation["source"],"step":observation["step"],"dispatch":observation["dispatch"],"event":event});
         if kind == "dispatch" {
             observations.push(projected);
-        } else if observation["source"]["kind"] == "receiver"
-            && matches!(
-                kind,
-                "bootstrap-host"
-                    | "lifecycle-installation"
-                    | "server-membership"
-                    | "agent-membership"
-                    | "network-observation"
-                    | "ingress-observation"
-                    | "cert-manager-observation"
-                    | "issuer-observation"
-                    | "certificate-observation"
-                    | "registry-storage-observation"
-                    | "registry-service-observation"
-                    | "registry-endpoint-observation"
-                    | "registry-auth-observation"
-                    | "registry-token-observation"
-                    | "replication-observation"
-                    | "node-observation"
-            )
-        {
+        } else if matches!(
+            observation["source"]["kind"].as_str(),
+            Some("receiver" | "host")
+        ) && matches!(
+            kind,
+            "host"
+                | "bootstrap-host"
+                | "lifecycle-installation"
+                | "server-membership"
+                | "agent-membership"
+                | "network-observation"
+                | "ingress-observation"
+                | "cert-manager-observation"
+                | "issuer-observation"
+                | "certificate-observation"
+                | "registry-storage-observation"
+                | "registry-service-observation"
+                | "registry-endpoint-observation"
+                | "registry-auth-observation"
+                | "registry-token-observation"
+                | "replication-observation"
+                | "node-observation"
+        ) {
             let key = canonical(&json!([
                 kind,
                 step["action"],
                 observation["source"]["machine"],
-                event["member"]
+                event["member"],
+                observation["step"]
             ]))?;
             latest.insert(key, projected);
         }
@@ -2341,8 +1722,8 @@ fn attempt_evidence(snapshot: &Snapshot, attempt: &Value) -> Result<(Value, Valu
                 })
             {
                 "succeeded"
-            } else if summary["outcome"] == "unknown" && !steps.is_empty() {
-                "unknown"
+            } else if summary["outcome"] == "interrupted" && !steps.is_empty() {
+                "interrupted"
             } else {
                 "pending"
             };
@@ -2351,7 +1732,7 @@ fn attempt_evidence(snapshot: &Snapshot, attempt: &Value) -> Result<(Value, Valu
         .collect();
     let evidence = json!({"operation":current.request["operation"],"attempt":attempt,
         "outcome":summary["outcome"],"readiness":readiness,"members":members,"observations":observations});
-    report::render(&evidence, false)?;
+    report::render_within(&evidence, false, bound)?;
     Ok((evidence, summary))
 }
 

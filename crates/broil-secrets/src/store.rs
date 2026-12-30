@@ -290,12 +290,6 @@ impl Store {
         sops::inspect(&target.load()?)?;
         target.fresh(self)
     }
-    pub fn plaintext_metadata(&self, id: &SetId) -> Result<(Vec<String>, String)> {
-        let mut target = self.target(id.file_path(), false, false)?;
-        let metadata = sops::plaintext_metadata(&target.load()?)?;
-        target.fresh(self)?;
-        Ok(metadata)
-    }
     pub fn status(&self, id: &SetId) -> Result<UnauthenticatedStatus> {
         let mut target = self.target(id.file_path(), false, false)?;
         let status = owned::status(&target.load()?)?;

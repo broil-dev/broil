@@ -1,0 +1,5 @@
+# Kept out of every image build: the root context is the whole project.
+.git
+state
+local
+broil/secrets

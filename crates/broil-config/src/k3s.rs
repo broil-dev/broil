@@ -1,23 +1,12 @@
 // Copyright 2026 Broil contributors
 // SPDX-License-Identifier: Apache-2.0
 
-pub(crate) mod applications;
-mod registry;
 pub mod select;
 mod syntax;
-pub use syntax::{
-    dns as valid_member_name, exact_version as valid_registry_version,
-    k3s_version as valid_k3s_version,
-};
+pub use syntax::{dns as valid_member_name, k3s_version as valid_k3s_version};
 
 use crate::{images::secret_reference, raw::RawValue};
-use broil_core::{
-    error::ConfigError,
-    images::reference::Authority,
-    k3s::*,
-    model::ConfigValue,
-    secrets::{parse_age_recipient, valid_address},
-};
+use broil_core::{error::ConfigError, images::reference::Authority, k3s::*, model::ConfigValue};
 use std::collections::{BTreeMap, BTreeSet};
 use syntax::*;
 
@@ -26,21 +15,10 @@ pub(crate) fn targets(v: &RawValue, path: &str) -> Result<BTreeMap<String, Targe
 }
 
 fn target(v: &RawValue, path: &str) -> Result<Target, ConfigError> {
-    let (
-        mut version,
-        mut members,
-        mut api,
-        mut registration_endpoint,
-        mut network,
-        mut infrastructure,
-        mut credentials,
-        mut lifecycle_script,
-        mut bootstrap,
-        mut backup,
-    ) = (None, None, None, None, None, None, None, None, None, None);
-    let (mut privilege, mut agent_wave_size, mut operation_timeout, mut step_timeout, mut registry) =
+    let (mut version, mut members, mut api, mut registration_endpoint, mut network) =
         (None, None, None, None, None);
-    let mut node_registries = Vec::new();
+    let (mut credentials, mut privilege) = (None, None);
+    let (mut agent_wave_size, mut operation_timeout, mut step_timeout) = (None, None, None);
     for (k, v) in pairs(v, path, false)? {
         let k = key(k, path)?;
         let p = format!("{path}.{k}");
@@ -61,23 +39,11 @@ fn target(v: &RawValue, path: &str) -> Result<Target, ConfigError> {
             "api" => api = Some(parse_api(v, &p)?),
             "registration_endpoint" => registration_endpoint = Some(endpoint(v, &p)?),
             "network" => network = Some(parse_network(v, &p)?),
-            "infrastructure" => infrastructure = Some(parse_infrastructure(v, &p)?),
             "credentials" => credentials = Some(parse_credentials(v, &p)?),
             "privilege" => privilege = Some(nonempty(v, &p)?),
-            "lifecycle_script" => lifecycle_script = Some(nonempty(v, &p)?),
-            "bootstrap" => bootstrap = Some(parse_bootstrap(v, &p)?),
-            "backup" => backup = Some(parse_backup(v, &p)?),
             "agent_wave_size" => agent_wave_size = Some(integer(v, &p, 16)? as u8),
             "operation_timeout" => operation_timeout = Some(duration(v, &p, 24)?),
             "step_timeout" => step_timeout = Some(duration(v, &p, 2)?),
-            "registry" => registry = registry::managed(v, &p)?,
-            "node_registries" => {
-                node_registries = sequence(v, &p)?
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| registry::node(v, &format!("{p}.{i}")))
-                    .collect::<Result<_, _>>()?
-            }
             _ => return Err(unknown(&p)),
         }
     }
@@ -90,17 +56,11 @@ fn target(v: &RawValue, path: &str) -> Result<Target, ConfigError> {
             &format!("{path}.registration_endpoint"),
         )?,
         network: required(network, &format!("{path}.network"))?,
-        infrastructure: required(infrastructure, &format!("{path}.infrastructure"))?,
         credentials: required(credentials, &format!("{path}.credentials"))?,
         privilege,
-        lifecycle_script: required(lifecycle_script, &format!("{path}.lifecycle_script"))?,
-        bootstrap: required(bootstrap, &format!("{path}.bootstrap"))?,
-        backup: required(backup, &format!("{path}.backup"))?,
         agent_wave_size,
         operation_timeout,
         step_timeout,
-        registry,
-        node_registries,
     };
     consistent(&result, path)?;
     Ok(result)
@@ -263,135 +223,6 @@ fn parse_network(v: &RawValue, path: &str) -> Result<Network, ConfigError> {
     Ok(result)
 }
 
-fn parse_infrastructure(v: &RawValue, path: &str) -> Result<Infrastructure, ConfigError> {
-    let (mut version, mut ingress_members) = (None, None);
-    let (mut issuers, mut certificates) = (BTreeMap::new(), BTreeMap::new());
-    for (k, v) in pairs(v, path, false)? {
-        let k = key(k, path)?;
-        let p = format!("{path}.{k}");
-        match k {
-            "cert_manager_version" => {
-                version = Some(checked(v, &p, exact_version, "an exact component version")?)
-            }
-            "ingress_members" => ingress_members = Some(strings(v, &p, false, dns)?),
-            "issuers" => issuers = named(v, &p, issuer)?,
-            "certificates" => certificates = named(v, &p, certificate)?,
-            _ => return Err(unknown(&p)),
-        }
-    }
-    for (name, cert) in &certificates {
-        if !issuers.contains_key(&cert.issuer) {
-            return Err(invalid(
-                &format!("{path}.certificates.{name}.issuer"),
-                "a declared issuer in this target",
-            ));
-        }
-    }
-    Ok(Infrastructure {
-        cert_manager_version: required(version, &format!("{path}.cert_manager_version"))?,
-        ingress_members: required(ingress_members, &format!("{path}.ingress_members"))?,
-        issuers,
-        certificates,
-    })
-}
-
-fn issuer(v: &RawValue, path: &str) -> Result<Issuer, ConfigError> {
-    let (mut kind, mut cert, mut private_key, mut server, mut email, mut account_key) =
-        (None, None, None, None, None, None);
-    for (k, v) in pairs(v, path, false)? {
-        let k = key(k, path)?;
-        let p = format!("{path}.{k}");
-        match k {
-            "kind" => {
-                kind = Some(checked(
-                    v,
-                    &p,
-                    |s| matches!(s, "private-ca" | "acme-http01"),
-                    "private-ca or acme-http01",
-                )?)
-            }
-            "certificate" => cert = Some(secret_reference(v, &p)?),
-            "key" => private_key = Some(secret_reference(v, &p)?),
-            "server" => {
-                server = Some(checked(
-                    v,
-                    &p,
-                    |s| {
-                        s.get(..8)
-                            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-                            && valid_address(s)
-                    },
-                    "an HTTPS issuer URL without userinfo, query or fragment",
-                )?)
-            }
-            "email" => {
-                email = Some(checked(
-                    v,
-                    &p,
-                    |s| {
-                        s.split_once('@').is_some_and(|(a, b)| {
-                            !a.is_empty() && !b.is_empty() && !b.contains('@')
-                        }) && !s.chars().any(|c| c.is_control() || c.is_whitespace())
-                    },
-                    "a public email contact",
-                )?)
-            }
-            "account_key" => account_key = Some(secret_reference(v, &p)?),
-            _ => return Err(unknown(&p)),
-        }
-    }
-    match required(kind, &format!("{path}.kind"))?.as_str() {
-        "private-ca" => {
-            if server.is_some() || email.is_some() || account_key.is_some() {
-                return Err(invalid(path, "private-CA fields only"));
-            }
-            Ok(Issuer::PrivateCa {
-                certificate: required(cert, &format!("{path}.certificate"))?,
-                key: required(private_key, &format!("{path}.key"))?,
-            })
-        }
-        _ => {
-            if cert.is_some() || private_key.is_some() {
-                return Err(invalid(path, "ACME fields only"));
-            }
-            Ok(Issuer::AcmeHttp01 {
-                server: required(server, &format!("{path}.server"))?,
-                email: required(email, &format!("{path}.email"))?,
-                account_key: required(account_key, &format!("{path}.account_key"))?,
-            })
-        }
-    }
-}
-
-fn certificate(v: &RawValue, path: &str) -> Result<Certificate, ConfigError> {
-    let (mut issuer, mut dns_names, mut lifetime, mut renew_before) = (None, None, None, None);
-    for (k, v) in pairs(v, path, false)? {
-        let k = key(k, path)?;
-        let p = format!("{path}.{k}");
-        match k {
-            "issuer" => issuer = Some(name(v, &p)?),
-            "dns_names" => dns_names = Some(strings(v, &p, false, dns)?),
-            "duration" => lifetime = Some(duration(v, &p, 8760)?),
-            "renew_before" => renew_before = Some(duration(v, &p, 8760)?),
-            _ => return Err(unknown(&p)),
-        }
-    }
-    if renew_before.as_ref().map_or(720 * 3600, |d| d.seconds)
-        >= lifetime.as_ref().map_or(2160 * 3600, |d| d.seconds)
-    {
-        return Err(invalid(
-            &format!("{path}.renew_before"),
-            "less than the certificate duration",
-        ));
-    }
-    Ok(Certificate {
-        issuer: required(issuer, &format!("{path}.issuer"))?,
-        dns_names: required(dns_names, &format!("{path}.dns_names"))?,
-        duration: lifetime,
-        renew_before,
-    })
-}
-
 fn parse_credentials(v: &RawValue, path: &str) -> Result<Credentials, ConfigError> {
     let (mut server_token, mut agent_token) = (None, None);
     for (k, v) in pairs(v, path, false)? {
@@ -411,69 +242,6 @@ fn parse_credentials(v: &RawValue, path: &str) -> Result<Credentials, ConfigErro
         return Err(invalid(path, "distinct server and agent token references"));
     }
     Ok(result)
-}
-
-fn parse_bootstrap(v: &RawValue, path: &str) -> Result<Bootstrap, ConfigError> {
-    let (mut mode, mut manifest, mut bundle) = (None, None, None);
-    for (k, v) in pairs(v, path, false)? {
-        let k = key(k, path)?;
-        let p = format!("{path}.{k}");
-        match k {
-            "mode" => {
-                mode = Some(match text(v, &p)?.as_str() {
-                    "online" => BootstrapMode::Online,
-                    "bundle" => BootstrapMode::Bundle,
-                    _ => return Err(invalid(&p, "online or bundle")),
-                })
-            }
-            "manifest" => manifest = Some(path_value(v, &p, false)?),
-            "bundle" => bundle = Some(path_value(v, &p, false)?),
-            _ => return Err(unknown(&p)),
-        }
-    }
-    let mode = required(mode, &format!("{path}.mode"))?;
-    if (mode == BootstrapMode::Bundle) != bundle.is_some() {
-        return Err(invalid(
-            &format!("{path}.bundle"),
-            "present exactly when mode is bundle",
-        ));
-    }
-    Ok(Bootstrap {
-        mode,
-        manifest: required(manifest, &format!("{path}.manifest"))?,
-        bundle,
-    })
-}
-
-fn parse_backup(v: &RawValue, path: &str) -> Result<Backup, ConfigError> {
-    let (mut machine, mut directory, mut recipient, mut identity, mut max_age) =
-        (None, None, None, None, None);
-    for (k, v) in pairs(v, path, false)? {
-        let k = key(k, path)?;
-        let p = format!("{path}.{k}");
-        match k {
-            "machine" => machine = Some(nonempty(v, &p)?),
-            "path" => directory = Some(path_value(v, &p, true)?),
-            "recipient" => {
-                recipient = Some(checked(
-                    v,
-                    &p,
-                    |s| parse_age_recipient(s).is_some(),
-                    "a public age X25519 recipient",
-                )?)
-            }
-            "identity" => identity = Some(secret_reference(v, &p)?),
-            "max_age" => max_age = Some(duration(v, &p, 168)?),
-            _ => return Err(unknown(&p)),
-        }
-    }
-    Ok(Backup {
-        machine: required(machine, &format!("{path}.machine"))?,
-        path: required(directory, &format!("{path}.path"))?,
-        recipient: required(recipient, &format!("{path}.recipient"))?,
-        identity: required(identity, &format!("{path}.identity"))?,
-        max_age,
-    })
 }
 
 fn consistent(t: &Target, path: &str) -> Result<(), ConfigError> {
@@ -505,20 +273,6 @@ fn consistent(t: &Target, path: &str) -> Result<(), ConfigError> {
             "exactly one or three servers",
         ));
     }
-    if machines.contains(&t.backup.machine) {
-        return Err(invalid(
-            &format!("{path}.backup.machine"),
-            "outside this target's member set",
-        ));
-    }
-    for (i, name) in t.infrastructure.ingress_members.iter().enumerate() {
-        if !names.contains(name) {
-            return Err(invalid(
-                &format!("{path}.infrastructure.ingress_members.{i}"),
-                "a member name in this target",
-            ));
-        }
-    }
     for host in [
         &t.api.endpoint.authority.host,
         &t.registration_endpoint.authority.host,
@@ -537,20 +291,6 @@ fn consistent(t: &Target, path: &str) -> Result<(), ConfigError> {
             &format!("{path}.step_timeout"),
             "no greater than the operation timeout",
         ));
-    }
-    if let Some(r) = &t.registry {
-        if !names.contains(&r.member) {
-            return Err(invalid(
-                &format!("{path}.registry.member"),
-                "a member name in this target",
-            ));
-        }
-        if !t.infrastructure.certificates.contains_key(&r.certificate) {
-            return Err(invalid(
-                &format!("{path}.registry.certificate"),
-                "a certificate in this target",
-            ));
-        }
     }
     Ok(())
 }
@@ -573,10 +313,6 @@ pub(crate) fn normalize(environment: &mut BTreeMap<String, ConfigValue>) {
         let ConfigValue::Mapping(t) = target else {
             unreachable!("validated target")
         };
-        map(t, "registry");
-        let infrastructure = map(t, "infrastructure");
-        map(infrastructure, "issuers");
-        map(infrastructure, "certificates");
         if let Some(ConfigValue::Sequence(members)) = t.get_mut("members") {
             for member in members {
                 let ConfigValue::Mapping(m) = member else {

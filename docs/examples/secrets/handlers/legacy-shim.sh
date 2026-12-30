@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Broil contributors
+# SPDX-License-Identifier: Apache-2.0
 # Adapt the four documented legacy profiles without changing their source files.
 set -euo pipefail
 export LC_ALL=C

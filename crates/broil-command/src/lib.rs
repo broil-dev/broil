@@ -5,7 +5,6 @@
 
 pub mod env;
 pub mod execenv;
-pub mod executable;
 pub mod get;
 pub mod help;
 pub mod images;

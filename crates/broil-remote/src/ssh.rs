@@ -1017,7 +1017,11 @@ fn plan_target(
         name: machine.name.clone(),
         address: machine.address.clone(),
         port: machine.port,
-        alias: target_alias(root, &inventory.environment, &machine.name),
+        alias: target_alias(
+            root,
+            inventory.machine_trust_environment(&machine.name),
+            &machine.name,
+        ),
         profile: machine.canonical_profile.clone(),
         bootstrap_profiles: machine
             .bootstrap_profiles
@@ -1033,7 +1037,11 @@ fn plan_target(
 fn plan_jump(root: &Path, inventory: &EffectiveInventory, jump: &EffectiveJump) -> SshJump {
     let alias = match jump.scope {
         JumpScope::Root => root_jump_alias(root, &jump.name),
-        JumpScope::Environment => env_jump_alias(root, &inventory.environment, &jump.name),
+        JumpScope::Environment => env_jump_alias(
+            root,
+            inventory.jump_trust_environment(&jump.name),
+            &jump.name,
+        ),
     };
     SshJump {
         name: jump.name.clone(),

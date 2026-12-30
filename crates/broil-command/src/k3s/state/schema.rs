@@ -12,6 +12,26 @@ pub(in crate::k3s) const HOST_CHECKS: [&str; 17] = [
     "canonical-access",
     "privilege",
     "tools",
+    "cgroups",
+    "kernel",
+    "swap",
+    "capacity",
+    "destination-storage",
+    "interface",
+    "dns",
+    "routes",
+    "clock",
+    "ports",
+    "foreign-installation",
+    "existing-generation",
+    "bootstrap-cache",
+];
+
+const EARLIER_HOST_CHECKS: [&str; 17] = [
+    "host-profile",
+    "canonical-access",
+    "privilege",
+    "tools",
     "sftp",
     "cgroups",
     "kernel",
@@ -34,6 +54,24 @@ fn text(value: Private<'_>, check: impl FnOnce(&str) -> bool) -> Result<()> {
         value.len() <= 4096 && !value.contains('\0') && check(value),
         Failure::Integrity,
     )
+}
+
+fn first_server(value: Private<'_>) -> Result<()> {
+    let members = value.field("members")?.array()?;
+    let first = members.first().ok_or(Failure::Integrity)?;
+    require(
+        value.field("member")?.raw() == first.raw() && first.field("role")?.equals("server")?,
+        Failure::Integrity,
+    )
+}
+
+fn procedure_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name.split('-').all(|w| {
+            !w.is_empty()
+                && w.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
 }
 
 fn named(value: Private<'_>, names: &str) -> Result<()> {
@@ -112,14 +150,6 @@ fn version(value: Private<'_>) -> Result<()> {
     }
 }
 
-fn version_2(value: Private<'_>) -> Result<()> {
-    match value.number()? {
-        2 => Ok(()),
-        n if n > 2 => Err(Failure::UnsupportedVersion),
-        _ => Err(Failure::Integrity),
-    }
-}
-
 fn storage_fact(value: Private<'_>) -> Result<()> {
     object(
         value,
@@ -170,14 +200,18 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
         "true" => require(value.boolean()?, Failure::Integrity),
         "false" => require(!value.boolean()?, Failure::Integrity),
         "version" => version(value),
-        "version-2" => version_2(value),
         "request-version" => match value.number()? {
-            1 | 2 => Ok(()),
-            n if n > 2 => Err(Failure::UnsupportedVersion),
+            1..=3 => Ok(()),
+            n if n > 3 => Err(Failure::UnsupportedVersion),
             _ => Err(Failure::Integrity),
         },
-        "server-version" => integer(value, 2, 2),
-        "agent-version" => integer(value, 3, 3),
+        "record-version" => match value.number()? {
+            1 | 3 => Ok(()),
+            n if n > 3 => Err(Failure::UnsupportedVersion),
+            _ => Err(Failure::Integrity),
+        },
+        "server-version" => integer(value, 2, 3),
+        "agent-version" => integer(value, 3, 4),
         "api-endpoint" => text(value, |s| {
             s.starts_with("https://") && !s.starts_with("https://127.0.0.1:") && s.len() <= 512
         }),
@@ -200,10 +234,22 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
             value,
             "configuration|capability|credential|authentication|trust|ownership|integrity|storage|transport|readiness|timeout|cancelled|bound|unsupported-version|busy",
         ),
-        "outcome" => named(value, "pending|running|succeeded|failed|cancelled|unknown"),
+        "step-action" => text(value, |s| {
+            s.strip_prefix("host:")
+                .or_else(|| s.strip_prefix("api:"))
+                .is_some_and(procedure_name)
+        }),
+        "procedure" => text(value, procedure_name),
+        "command" => text(value, |s| {
+            s.starts_with("k3s ") && s.len() <= 512 && s.bytes().all(|b| (0x20..0x7f).contains(&b))
+        }),
+        "outcome" => named(
+            value,
+            "pending|running|succeeded|failed|cancelled|interrupted|unknown",
+        ),
         "action" => named(
             value,
-            "inspect|reserve-owner|acquire-writer|prepare-input|admit-credential|seal-writer|retire-writer|rebind-claim|prune-attempts|credential:supply-initial-server|credential:read-server-join|credential:supply-server-join|credential:read-agent-join|credential:supply-agent-join|credential:check-admin|credential:supply-issuer-ca|credential:supply-issuer-acme|credential:supply-registry-signing|credential:supply-registry-principal|credential:supply-node-registry|credential:supply-recovery-key|credential:supply-recovery-server-token|credential:apply-secret|bootstrap:inspect-host|bootstrap:inspect-generation|bootstrap:prepare-generation|bootstrap:download-asset|bootstrap:receive-asset|bootstrap:complete-generation|lifecycle:inspect-installation|lifecycle:activate-server|lifecycle:start-server|lifecycle:observe-server|lifecycle:publish-identity|lifecycle:publish-cluster|lifecycle:prepare-join-source|lifecycle:inspect-owned-server|lifecycle:inspect-join|lifecycle:observe-membership|lifecycle:activate-join|lifecycle:start-join|lifecycle:observe-join|lifecycle:publish-member|lifecycle:inspect-agent|lifecycle:observe-agent-membership|lifecycle:activate-agent|lifecycle:start-agent|lifecycle:observe-agent|lifecycle:publish-agent|lifecycle:network-inspect-host|lifecycle:network-inspect-objects|lifecycle:network-create-object|lifecycle:ingress-inspect-host|lifecycle:ingress-import-image|lifecycle:ingress-inspect-objects|lifecycle:ingress-create-object|lifecycle:cert-manager-inspect-host|lifecycle:cert-manager-import-images|lifecycle:cert-manager-inspect-objects|lifecycle:cert-manager-create-objects|lifecycle:issuer-inspect-objects|lifecycle:issuer-create-object|lifecycle:issuer-register-input|lifecycle:issuer-activate|lifecycle:issuer-create-issuer|lifecycle:certificate-inspect-objects|lifecycle:certificate-create-object|lifecycle:registry-storage-inspect-storage|lifecycle:registry-storage-create-storage|lifecycle:registry-storage-inspect-objects|lifecycle:registry-storage-create-object|lifecycle:registry-service-inspect-host|lifecycle:registry-service-import-image|lifecycle:registry-service-inspect-objects|lifecycle:registry-service-create-object|lifecycle:registry-endpoint-inspect-objects|lifecycle:registry-endpoint-create-object|lifecycle:registry-auth-inspect-objects|lifecycle:registry-auth-create-object|lifecycle:registry-auth-register-input|lifecycle:registry-auth-activate|lifecycle:registry-token-inspect-host|lifecycle:registry-token-import-image|lifecycle:registry-token-inspect-objects|lifecycle:registry-token-create-object|lifecycle:registry-token-configure-token|lifecycle:registry-token-switch-registry|lifecycle:registry-token-configure-principals|lifecycle:node-restart|lifecycle:node-observe-node|lifecycle:node-configure-registries|lifecycle:registry-replication-inspect-replication|lifecycle:registry-replication-create-replication|lifecycle:registry-replication-create-replica|lifecycle:registry-replication-configure-replication|lifecycle:registry-replication-scan-replica|lifecycle:registry-replication-revert-replica|lifecycle:registry-replication-remove-device|lifecycle:registry-replication-stop-replication|lifecycle:registry-replication-inspect-objects|lifecycle:registry-replication-create-object|lifecycle:registry-replication-configure-reader|lifecycle:registry-replication-stop-writer|lifecycle:registry-replication-start-writer|lifecycle:delivery-inspect-images|lifecycle:delivery-check-closure|lifecycle:delivery-pull-image|lifecycle:delivery-pin-image|lifecycle:delivery-unpin-image|lifecycle:delivery-read-origin-log|lifecycle:node-cordon|lifecycle:node-uncordon|lifecycle:node-observe-drain|lifecycle:node-evict|lifecycle:node-delete-node|lifecycle:node-stop-member|lifecycle:node-start-member|lifecycle:release-discover-kinds|lifecycle:release-apply-objects|lifecycle:release-inspect-workloads|lifecycle:release-observe-release|hook:before_apply|hook:health",
+            "inspect|reserve-owner|acquire-writer|prepare-input|admit-credential|seal-writer|retire-writer|rebind-claim|prune-attempts|credential:supply-initial-server|credential:read-server-join|credential:supply-server-join|credential:read-agent-join|credential:supply-agent-join|credential:check-admin|credential:supply-issuer-ca|credential:supply-issuer-acme|credential:supply-registry-signing|credential:supply-registry-principal|credential:supply-node-registry|credential:supply-recovery-key|credential:supply-recovery-server-token|credential:apply-secret|bootstrap:inspect-host|bootstrap:inspect-generation|bootstrap:prepare-generation|bootstrap:copy-asset|bootstrap:download-asset|bootstrap:receive-asset|bootstrap:complete-generation|lifecycle:inspect-installation|lifecycle:activate-server|lifecycle:start-server|lifecycle:observe-server|lifecycle:publish-identity|lifecycle:publish-cluster|lifecycle:prepare-join-source|lifecycle:inspect-owned-server|lifecycle:inspect-join|lifecycle:observe-membership|lifecycle:activate-join|lifecycle:start-join|lifecycle:observe-join|lifecycle:publish-member|lifecycle:inspect-agent|lifecycle:observe-agent-membership|lifecycle:activate-agent|lifecycle:start-agent|lifecycle:observe-agent|lifecycle:publish-agent|lifecycle:network-inspect-host|lifecycle:network-inspect-objects|lifecycle:network-create-object|lifecycle:ingress-inspect-host|lifecycle:ingress-import-image|lifecycle:ingress-inspect-objects|lifecycle:ingress-create-object|lifecycle:cert-manager-inspect-host|lifecycle:cert-manager-import-images|lifecycle:cert-manager-inspect-objects|lifecycle:cert-manager-create-objects|lifecycle:issuer-inspect-objects|lifecycle:issuer-create-object|lifecycle:issuer-register-input|lifecycle:issuer-activate|lifecycle:issuer-create-issuer|lifecycle:certificate-inspect-objects|lifecycle:certificate-create-object|lifecycle:registry-storage-inspect-storage|lifecycle:registry-storage-create-storage|lifecycle:registry-storage-inspect-objects|lifecycle:registry-storage-create-object|lifecycle:registry-service-inspect-host|lifecycle:registry-service-import-image|lifecycle:registry-service-inspect-objects|lifecycle:registry-service-create-object|lifecycle:registry-endpoint-inspect-objects|lifecycle:registry-endpoint-create-object|lifecycle:registry-auth-inspect-objects|lifecycle:registry-auth-create-object|lifecycle:registry-auth-register-input|lifecycle:registry-auth-activate|lifecycle:registry-token-inspect-host|lifecycle:registry-token-import-image|lifecycle:registry-token-inspect-objects|lifecycle:registry-token-create-object|lifecycle:registry-token-configure-token|lifecycle:registry-token-switch-registry|lifecycle:registry-token-configure-principals|lifecycle:node-restart|lifecycle:node-observe-node|lifecycle:node-configure-registries|lifecycle:registry-replication-inspect-replication|lifecycle:registry-replication-create-replication|lifecycle:registry-replication-create-replica|lifecycle:registry-replication-configure-replication|lifecycle:registry-replication-scan-replica|lifecycle:registry-replication-revert-replica|lifecycle:registry-replication-remove-device|lifecycle:registry-replication-stop-replication|lifecycle:registry-replication-inspect-objects|lifecycle:registry-replication-create-object|lifecycle:registry-replication-configure-reader|lifecycle:registry-replication-stop-writer|lifecycle:registry-replication-start-writer|lifecycle:delivery-inspect-images|lifecycle:delivery-check-closure|lifecycle:delivery-pull-image|lifecycle:delivery-pin-image|lifecycle:delivery-unpin-image|lifecycle:delivery-read-origin-log|lifecycle:node-cordon|lifecycle:node-uncordon|lifecycle:node-observe-drain|lifecycle:node-evict|lifecycle:node-delete-node|lifecycle:node-stop-member|lifecycle:node-start-member|lifecycle:release-discover-kinds|lifecycle:release-apply-objects|lifecycle:release-inspect-workloads|lifecycle:release-observe-release|lifecycle:release-inspect-reset|lifecycle:release-delete-namespaces|lifecycle:release-delete-objects|lifecycle:release-wait-reset|hook:before_apply|hook:health",
         ),
         "credential" => named(
             value,
@@ -331,7 +377,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
             ],
         ),
         "Members" => array(value, "Member", 1, 128),
-        "Excluded" => object(value, &[("member", "Member"), ("reason", "=unreachable")]),
         "OwnerWriter" => object(
             value,
             &[
@@ -397,10 +442,21 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("config_sha256", "hash"),
                 ("references_sha256", "hash"),
                 ("profile_sha256", "hash"),
-                ("script_sha256", "hash"),
                 ("tools", "Tools"),
             ],
-        ),
+        )
+        .or_else(|_| {
+            object(
+                value,
+                &[
+                    ("config_sha256", "hash"),
+                    ("references_sha256", "hash"),
+                    ("profile_sha256", "hash"),
+                    ("script_sha256", "hash"),
+                    ("tools", "Tools"),
+                ],
+            )
+        }),
         "Binding" => object(
             value,
             &[
@@ -417,60 +473,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("fingerprints", "Fingerprints"),
             ],
         ),
-        "Header" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-state"),
-                    ("version", "version"),
-                    ("action", "action"),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("payload", "Public"),
-                ],
-            )?;
-            integer(value.field("remaining_ms")?, 1, 30000)?;
-            let action = value.field("action")?.text()?;
-            let fields: &[(&str, &str)] = match action.get() {
-                b"inspect" => &[
-                    ("subject", "owner|writer|dispatch|resource|identity"),
-                    ("dispatch", "?nonce"),
-                    ("resource", "?Resource"),
-                ],
-                b"reserve-owner" => &[
-                    ("members", "Members"),
-                    ("excluded", "?Excluded"),
-                    ("cluster", "?Cluster"),
-                    ("fingerprints", "Fingerprints"),
-                ],
-                b"acquire-writer" => &[
-                    ("members", "Members"),
-                    ("excluded", "?Excluded"),
-                    ("sequence", "counter"),
-                    ("reserve", "bool"),
-                ],
-                b"prepare-input" => &[("resource", "Resource"), ("projection", "Public")],
-                b"admit-credential" => &[
-                    ("action", "credential"),
-                    ("request_id", "nonce"),
-                    ("credential_step", "step"),
-                    ("admission_sha256", "hash"),
-                    ("selection_sha256", "hash"),
-                    ("resource", "Resource"),
-                ],
-                b"seal-writer" => &[("members", "Members"), ("excluded", "?Excluded")],
-                b"retire-writer" => &[
-                    ("seals", "Seals"),
-                    ("members", "Members"),
-                    ("excluded", "?Excluded"),
-                ],
-                b"rebind-claim" => &[("members", "Members"), ("participants_sha256", "hash")],
-                b"prune-attempts" => &[("attempts", "Nonces"), ("watermark_sequence", "counter")],
-                _ => return Err(Failure::Capability),
-            };
-            object(value.field("payload")?, fields)
-        }
         "asset-id" => text(value, |s| {
             s.len() <= 64
                 && s.bytes()
@@ -480,23 +482,26 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         }),
         "BootstrapRecipe" => {
-            object(
-                value,
-                &[
-                    ("schema", "version"),
-                    ("scope", "Scope"),
-                    ("owner", "nonce"),
-                    ("operation", "operation"),
-                    ("attempt", "nonce"),
-                    ("members", "Members"),
-                    ("resources", "Resources"),
-                    ("mode", "online|bundle"),
-                    ("manifest", "BootstrapManifest"),
-                    ("index_sha256", "hash"),
-                    ("hosts", "BootstrapHosts"),
-                    ("network", "BootstrapNetwork"),
-                ],
-            )?;
+            let common = [
+                ("schema", "version"),
+                ("scope", "Scope"),
+                ("owner", "nonce"),
+                ("operation", "operation"),
+                ("attempt", "nonce"),
+                ("members", "Members"),
+                ("resources", "Resources"),
+                ("index_sha256", "hash"),
+                ("hosts", "BootstrapHosts"),
+                ("network", "BootstrapNetwork"),
+            ];
+            if value.optional("mode")?.is_some() {
+                let mut earlier = common.to_vec();
+                earlier.push(("mode", "online|bundle"));
+                earlier.push(("manifest", "BootstrapManifest"));
+                object(value, &earlier)?;
+            } else {
+                object(value, &common)?;
+            }
             let members = value.field("members")?.array()?;
             let hosts = value.field("hosts")?.array()?;
             let mut machines = Vec::with_capacity(members.len());
@@ -589,9 +594,8 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("url", "?name"),
             ],
         ),
-        "HostFacts" => object(
-            value,
-            &[
+        "HostFacts" => {
+            let common = [
                 ("os", "ubuntu|other|unknown"),
                 ("release", "24.04|other|unknown"),
                 ("architecture", "amd64|other|unknown"),
@@ -603,16 +607,46 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("required_bytes", "?uint"),
                 ("required_inodes", "?uint"),
                 ("mount_identity", "?FileIdentity"),
-                ("checks", "HostChecks"),
-            ],
-        ),
-        "HostChecks" => {
-            array(value, "HostCheck", HOST_CHECKS.len(), HOST_CHECKS.len())?;
-            for (check, name) in value.array()?.into_iter().zip(HOST_CHECKS) {
+            ];
+            let (names, checks) = if value.optional("cache")?.is_some() {
+                let mut names = common.to_vec();
+                names.push(("checks", "HostChecks"));
+                names.push(("cache", "?HostCache"));
+                if value.optional("missing_tools")?.is_some() {
+                    names.push(("missing_tools", "?HostMissingTools"));
+                }
+                (names, &HOST_CHECKS)
+            } else {
+                let mut names = common.to_vec();
+                names.push(("checks", "EarlierHostChecks"));
+                (names, &EARLIER_HOST_CHECKS)
+            };
+            object(value, &names)?;
+            let listed = value.field("checks")?.array()?;
+            require(listed.len() == checks.len(), Failure::Integrity)?;
+            for (check, name) in listed.into_iter().zip(checks) {
                 require(check.field("check")?.equals(name)?, Failure::Integrity)?;
             }
             Ok(())
         }
+        "HostChecks" => array(value, "HostCheck", HOST_CHECKS.len(), HOST_CHECKS.len()),
+        "EarlierHostChecks" => array(
+            value,
+            "HostCheck",
+            EARLIER_HOST_CHECKS.len(),
+            EARLIER_HOST_CHECKS.len(),
+        ),
+        "HostCache" => array(value, "HostCacheEntry", 0, 32),
+        "HostMissingTools" => array(value, "HostMissingTool", 0, 64),
+        "HostMissingTool" => object(value, &[("package", "name"), ("path", "path")]),
+        "HostCacheEntry" => object(
+            value,
+            &[
+                ("id", "asset-id"),
+                ("path", "path"),
+                ("status", "present|absent|differing"),
+            ],
+        ),
         "HostCheck" => object(value, &[("check", "name"), ("status", "pass|fail|unknown")]),
         "CompleteMarker" => object(
             value,
@@ -640,98 +674,28 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("identity", "FileIdentity"),
             ],
         ),
-        "BootstrapHeader" => {
+        "ServerRecipe" if value.field("schema")?.number()? == 3 => {
             object(
                 value,
                 &[
-                    ("protocol", "=broil-k3s-bootstrap"),
-                    ("version", "version"),
-                    (
-                        "action",
-                        "inspect-host|inspect-generation|prepare-generation|download-asset|receive-asset|complete-generation",
-                    ),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("payload", "BootstrapPayload"),
+                    ("schema", "server-version"),
+                    ("scope", "Scope"),
+                    ("owner", "nonce"),
+                    ("operation", "operation"),
+                    ("attempt", "nonce"),
+                    ("member", "Member"),
+                    ("members", "Members"),
+                    ("version", "name"),
+                    ("executable", "IndexEntry"),
+                    ("archive", "IndexEntry"),
+                    ("guard_sha256", "hash"),
+                    ("unit_sha256", "hash"),
+                    ("config", "ServerConfig"),
+                    ("api_endpoint", "api-endpoint"),
                 ],
             )?;
-            let action = value.field("action")?.text()?;
-            let single = matches!(action.get(), b"download-asset" | b"receive-asset");
-            let long = single
-                || action.get() == b"complete-generation"
-                || action.get() == b"prepare-generation";
-            integer(
-                value.field("remaining_ms")?,
-                1,
-                if long { 7_200_000 } else { 30_000 },
-            )?;
-            require(
-                value.field("payload")?.field("asset")?.is_null() != single,
-                Failure::Integrity,
-            )
+            first_server(value)
         }
-        "BootstrapPayload" => object(
-            value,
-            &[
-                ("recipe", "BootstrapRecipe"),
-                ("resource", "Resource"),
-                ("asset", "?asset-id"),
-            ],
-        ),
-        "BootstrapResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|absent|busy|refused|bound|unsupported-version|failed|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("facts", "?HostFacts"),
-                ("assets", "BootstrapAssetEvents"),
-                ("marker", "?CompleteMarker"),
-                ("failure", "?failure"),
-            ],
-        ),
-        "BootstrapAssetEvents" => array(value, "BootstrapAssetEvent", 0, 32),
-        "BootstrapAssetEvent" => object(
-            value,
-            &[
-                ("resource", "Resource"),
-                ("asset", "asset-id"),
-                ("identity", "?FileIdentity"),
-                ("state", "absent|received|verified|unknown"),
-            ],
-        ),
-        "BootstrapReady" => object(
-            value,
-            &[
-                ("kind", "=ready"),
-                ("input", "BootstrapInput"),
-                ("binding_sha256", "hash"),
-            ],
-        ),
-        "BootstrapInput" => object(
-            value,
-            &[
-                ("schema", "version"),
-                ("kind", "=bootstrap-input"),
-                ("binding", "Binding"),
-                ("resource", "Resource"),
-                ("asset", "asset-id"),
-                ("size", "counter"),
-                ("sha256", "hash"),
-                ("recipe_sha256", "hash"),
-                ("account", "name"),
-                ("uid", "uint"),
-                ("gid", "uint"),
-                ("directory", "FileIdentity"),
-                ("socket", "FileIdentity"),
-                ("temporary", "=upload.tmp"),
-                ("destination", "=received"),
-            ],
-        ),
         "ServerRecipe" => {
             object(
                 value,
@@ -754,40 +718,59 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                     ("api_endpoint", "api-endpoint"),
                 ],
             )?;
-            let members = value.field("members")?.array()?;
-            let first = members.first().ok_or(Failure::Integrity)?;
-            require(
-                value.field("member")?.raw() == first.raw()
-                    && first.field("role")?.equals("server")?,
-                Failure::Integrity,
-            )
+            first_server(value)
         }
         "JoinRecipe" => {
-            object(
-                value,
-                &[
-                    ("schema", "server-version"),
-                    ("scope", "Scope"),
-                    ("owner", "nonce"),
-                    ("operation", "operation"),
-                    ("attempt", "nonce"),
-                    ("source", "Member"),
-                    ("member", "Member"),
-                    ("members", "Members"),
-                    ("cluster", "Cluster"),
-                    ("installed", "InstalledServers"),
-                    ("assets", "ServerAssets"),
-                    ("input", "ServerInput"),
-                    ("source_input", "Resource"),
-                    ("version", "name"),
-                    ("executable", "IndexEntry"),
-                    ("archive", "IndexEntry"),
-                    ("guard_sha256", "hash"),
-                    ("unit_sha256", "hash"),
-                    ("config", "JoinServerConfig"),
-                    ("api_endpoint", "api-endpoint"),
-                ],
-            )?;
+            if value.field("schema")?.number()? == 3 {
+                object(
+                    value,
+                    &[
+                        ("schema", "server-version"),
+                        ("scope", "Scope"),
+                        ("owner", "nonce"),
+                        ("operation", "operation"),
+                        ("attempt", "nonce"),
+                        ("source", "Member"),
+                        ("member", "Member"),
+                        ("members", "Members"),
+                        ("cluster", "Cluster"),
+                        ("installed", "InstalledServers"),
+                        ("version", "name"),
+                        ("executable", "IndexEntry"),
+                        ("archive", "IndexEntry"),
+                        ("guard_sha256", "hash"),
+                        ("unit_sha256", "hash"),
+                        ("config", "JoinServerConfig"),
+                        ("api_endpoint", "api-endpoint"),
+                    ],
+                )?;
+            } else {
+                object(
+                    value,
+                    &[
+                        ("schema", "server-version"),
+                        ("scope", "Scope"),
+                        ("owner", "nonce"),
+                        ("operation", "operation"),
+                        ("attempt", "nonce"),
+                        ("source", "Member"),
+                        ("member", "Member"),
+                        ("members", "Members"),
+                        ("cluster", "Cluster"),
+                        ("installed", "InstalledServers"),
+                        ("assets", "ServerAssets"),
+                        ("input", "ServerInput"),
+                        ("source_input", "Resource"),
+                        ("version", "name"),
+                        ("executable", "IndexEntry"),
+                        ("archive", "IndexEntry"),
+                        ("guard_sha256", "hash"),
+                        ("unit_sha256", "hash"),
+                        ("config", "JoinServerConfig"),
+                        ("api_endpoint", "api-endpoint"),
+                    ],
+                )?;
+            }
             let members = value.field("members")?.array()?;
             let servers: Vec<_> = members
                 .iter()
@@ -822,32 +805,58 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
             )
         }
         "AgentJoinRecipe" => {
-            object(
-                value,
-                &[
-                    ("schema", "agent-version"),
-                    ("scope", "Scope"),
-                    ("owner", "nonce"),
-                    ("operation", "operation"),
-                    ("attempt", "nonce"),
-                    ("source", "Member"),
-                    ("member", "Member"),
-                    ("members", "Members"),
-                    ("cluster", "Cluster"),
-                    ("installed", "InstalledMembers"),
-                    ("wave", "AgentWave"),
-                    ("assets", "ServerAssets"),
-                    ("input", "ServerInput"),
-                    ("source_input", "Resource"),
-                    ("version", "name"),
-                    ("executable", "IndexEntry"),
-                    ("archive", "IndexEntry"),
-                    ("guard_sha256", "hash"),
-                    ("unit_sha256", "hash"),
-                    ("config", "AgentConfig"),
-                    ("api_endpoint", "api-endpoint"),
-                ],
-            )?;
+            if value.field("schema")?.number()? == 4 {
+                object(
+                    value,
+                    &[
+                        ("schema", "agent-version"),
+                        ("scope", "Scope"),
+                        ("owner", "nonce"),
+                        ("operation", "operation"),
+                        ("attempt", "nonce"),
+                        ("source", "Member"),
+                        ("member", "Member"),
+                        ("members", "Members"),
+                        ("cluster", "Cluster"),
+                        ("installed", "InstalledMembers"),
+                        ("wave", "AgentWave"),
+                        ("version", "name"),
+                        ("executable", "IndexEntry"),
+                        ("archive", "IndexEntry"),
+                        ("guard_sha256", "hash"),
+                        ("unit_sha256", "hash"),
+                        ("config", "AgentConfig"),
+                        ("api_endpoint", "api-endpoint"),
+                    ],
+                )?;
+            } else {
+                object(
+                    value,
+                    &[
+                        ("schema", "agent-version"),
+                        ("scope", "Scope"),
+                        ("owner", "nonce"),
+                        ("operation", "operation"),
+                        ("attempt", "nonce"),
+                        ("source", "Member"),
+                        ("member", "Member"),
+                        ("members", "Members"),
+                        ("cluster", "Cluster"),
+                        ("installed", "InstalledMembers"),
+                        ("wave", "AgentWave"),
+                        ("assets", "ServerAssets"),
+                        ("input", "ServerInput"),
+                        ("source_input", "Resource"),
+                        ("version", "name"),
+                        ("executable", "IndexEntry"),
+                        ("archive", "IndexEntry"),
+                        ("guard_sha256", "hash"),
+                        ("unit_sha256", "hash"),
+                        ("config", "AgentConfig"),
+                        ("api_endpoint", "api-endpoint"),
+                    ],
+                )?;
+            }
             let members = value.field("members")?.array()?;
             let installed = value.field("installed")?.array()?;
             let active: Vec<_> = members
@@ -984,7 +993,8 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
         "TlsSans" => array(value, "name", 0, 4096),
         "NodeEntries" => array(value, "name", 0, 1024),
         "DisabledComponents" => {
-            let names = [
+            const CURRENT: &[&str] = &["metrics-server"];
+            const EARLIER: &[&str] = &[
                 "coredns",
                 "local-storage",
                 "metrics-server",
@@ -992,11 +1002,17 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 "traefik",
             ];
             let entries = value.array()?;
-            require(entries.len() == names.len(), Failure::Integrity)?;
-            for (entry, name) in entries.into_iter().zip(names) {
-                require(entry.equals(name)?, Failure::Integrity)?;
+            let mut matched = false;
+            for names in [CURRENT, EARLIER] {
+                if entries.len() == names.len() {
+                    let mut equal = true;
+                    for (entry, name) in entries.iter().copied().zip(names) {
+                        equal &= entry.equals(name)?;
+                    }
+                    matched |= equal;
+                }
             }
-            Ok(())
+            require(matched, Failure::Integrity)
         }
         "ApiServerArgs" => {
             let entries = value.array()?;
@@ -1012,50 +1028,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("cluster", "Cluster"),
                 ("node_uid", "uid"),
                 ("data", "FileIdentity"),
-            ],
-        ),
-        "LifecyclePayload" => object(
-            value,
-            &[
-                ("recipe", "ServerRecipe"),
-                ("identity", "?LifecycleIdentity"),
-            ],
-        ),
-        "JoinLifecyclePayload" => {
-            object(
-                value,
-                &[
-                    ("recipe_kind", "initial|join"),
-                    ("recipe", "Public"),
-                    ("identity", "?LifecycleIdentity"),
-                    ("membership", "?Membership"),
-                    ("removed", "?MembershipRemoved"),
-                ],
-            )?;
-            check(
-                value.field("recipe")?,
-                if value.field("recipe_kind")?.equals("join")? {
-                    "JoinRecipe"
-                } else {
-                    "ServerRecipe"
-                },
-            )
-        }
-        "MembershipRemoved" => object(value, &[("member", "name"), ("node_ip", "ipv4")]),
-        "AgentLifecyclePayload" => object(
-            value,
-            &[
-                ("recipe", "AgentJoinRecipe"),
-                ("identity", "?LifecycleIdentity"),
-                ("agent_view", "?AgentView"),
-            ],
-        ),
-        "AgentSourcePayload" => object(
-            value,
-            &[
-                ("recipe", "AgentJoinRecipe"),
-                ("identity", "null"),
-                ("agent_view", "null"),
             ],
         ),
         "AgentView" => object(
@@ -1105,14 +1077,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
         ),
         "PeerUrls" => array(value, "name", 1, 1),
         "ClientUrls" => array(value, "name", 0, 1),
-        "LifecycleSourcePayload" => object(
-            value,
-            &[
-                ("resource", "Resource"),
-                ("projection", "Projection"),
-                ("recipe", "ServerRecipe"),
-            ],
-        ),
         "NetworkRecipe" => object(
             value,
             &[
@@ -1157,6 +1121,16 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
             ],
         ),
         "NetworkObjects" => array(value, "NetworkObject", 12, 12),
+        "AddonRow" => object(
+            value,
+            &[
+                ("kind", "Deployment|DaemonSet|Job|StorageClass"),
+                ("namespace", "?=kube-system"),
+                ("name", "?name"),
+                ("state", "ready|not-ready|absent"),
+            ],
+        ),
+        "AddonRows" => array(value, "AddonRow", 7, 7),
         "NetworkFact" => object(
             value,
             &[
@@ -1180,52 +1154,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("policy", "NetworkFact"),
                 ("capacity", "NetworkFact"),
                 ("service", "NetworkFact"),
-            ],
-        ),
-        "NetworkHeader" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-network"),
-                    ("version", "version"),
-                    ("action", "inspect-host|inspect-objects|create-object"),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("recipe", "NetworkRecipe"),
-                    ("original_recipe_sha256", "?hash"),
-                    ("object_ordinal", "?counter"),
-                    ("resource", "?Resource"),
-                    ("preflight", "?NetworkObjects"),
-                ],
-            )?;
-            let create = value.field("action")?.equals("create-object")?;
-            require(
-                value.field("object_ordinal")?.is_null() != create
-                    && value.field("resource")?.is_null() != create
-                    && value.field("preflight")?.is_null() != create,
-                Failure::Integrity,
-            )?;
-            integer(
-                value.field("remaining_ms")?,
-                1,
-                if create { 7_200_000 } else { 30_000 },
-            )
-        }
-        "NetworkResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|busy|refused|bound|unsupported-version|failed|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("hosts", "?NetworkHost"),
-                ("objects", "?NetworkObjects"),
-                ("services", "unobserved|ready|not-ready|unknown"),
-                ("storage", "unobserved|ready|not-ready|unknown"),
-                ("failure", "?failure"),
             ],
         ),
         "IngressRecipe" => object(
@@ -1320,61 +1248,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
             ],
         ),
         "Positions" => array(value, "counter", 0, 128),
-        "IngressPreflight" => object(
-            value,
-            &[("objects", "IngressObjects"), ("results", "IngressRecords")],
-        ),
-        "IngressHeader" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-ingress"),
-                    ("version", "version"),
-                    (
-                        "action",
-                        "inspect-host|import-image|inspect-objects|create-object",
-                    ),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("recipe", "IngressRecipe"),
-                    ("original_recipe_sha256", "?hash"),
-                    ("object_ordinal", "?counter"),
-                    ("resource", "?Resource"),
-                    ("preflight", "?IngressPreflight"),
-                ],
-            )?;
-            let create = value.field("action")?.equals("create-object")?;
-            let mutation = create || value.field("action")?.equals("import-image")?;
-            require(
-                value.field("object_ordinal")?.is_null() != create
-                    && value.field("preflight")?.is_null() != create
-                    && value.field("resource")?.is_null() != mutation,
-                Failure::Integrity,
-            )?;
-            integer(
-                value.field("remaining_ms")?,
-                1,
-                if mutation { 7_200_000 } else { 30_000 },
-            )
-        }
-        "IngressResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|busy|refused|bound|unsupported-version|failed|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("hosts", "?IngressHost"),
-                ("objects", "?IngressObjects"),
-                ("results", "?IngressRecords"),
-                ("ingress", "?IngressFacts"),
-                ("services", "?unobserved|not-ready"),
-                ("failure", "?failure"),
-            ],
-        ),
         "CertManagerRecipe" => object(
             value,
             &[
@@ -1410,7 +1283,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
             ],
         ),
         "CertManagerObjects" => array(value, "CertManagerObject", 47, 47),
-        "CertManagerUids" => array(value, "?uid", 47, 47),
         "CertManagerFact" => object(
             value,
             &[
@@ -1428,57 +1300,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("generation", "CertManagerFact"),
                 ("images", "CertManagerFact"),
                 ("runtime", "CertManagerFact"),
-            ],
-        ),
-        "CertManagerHeader" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-cert-manager"),
-                    ("version", "version"),
-                    (
-                        "action",
-                        "inspect-host|import-images|inspect-objects|create-objects",
-                    ),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("recipe", "CertManagerRecipe"),
-                    ("original_recipe_sha256", "?hash"),
-                    ("uids", "?CertManagerUids"),
-                    ("resource", "?Resource"),
-                    ("preflight", "?CertManagerObjects"),
-                ],
-            )?;
-            let action = value.field("action")?;
-            let create = action.equals("create-objects")?;
-            let mutation = create || action.equals("import-images")?;
-            require(
-                (value.field("uids")?.is_null() || action.equals("inspect-objects")?)
-                    && value.field("preflight")?.is_null() != create
-                    && value.field("resource")?.is_null() != mutation,
-                Failure::Integrity,
-            )?;
-            integer(
-                value.field("remaining_ms")?,
-                1,
-                if mutation { 7_200_000 } else { 30_000 },
-            )
-        }
-        "CertManagerResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|busy|refused|bound|unsupported-version|failed|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("hosts", "?CertManagerHost"),
-                ("objects", "?CertManagerObjects"),
-                ("webhook", "?CertManagerFact"),
-                ("services", "?unobserved|not-ready"),
-                ("failure", "?failure"),
             ],
         ),
         "IssuerSecretOrigin" => object(
@@ -1569,71 +1390,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("ready", "IssuerReady"),
             ],
         ),
-        "IssuerExpectedRegistration" => object(
-            value,
-            &[("directory", "FileIdentity"), ("record_sha256", "hash")],
-        ),
-        "IssuerExpected" => object(
-            value,
-            &[
-                ("secret", "?uid"),
-                ("cluster_issuer", "?uid"),
-                ("registration", "?IssuerExpectedRegistration"),
-            ],
-        ),
-        "IssuerPreflight" => object(
-            value,
-            &[("objects", "IssuerObjects"), ("issuer", "IssuerFact")],
-        ),
-        "IssuerHeader" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-issuer"),
-                    ("version", "version"),
-                    (
-                        "action",
-                        "inspect-objects|create-object|register-input|activate|create-issuer",
-                    ),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("recipe", "IssuerRecipe"),
-                    ("expected", "IssuerExpected"),
-                    ("resource", "?Resource"),
-                    ("preflight", "?IssuerPreflight"),
-                    ("projection", "?Projection"),
-                ],
-            )?;
-            let action = value.field("action")?;
-            let mutation = !action.equals("inspect-objects")?;
-            require(
-                value.field("resource")?.is_null() != mutation
-                    && value.field("preflight")?.is_null() != mutation
-                    && value.field("projection")?.is_null() != action.equals("register-input")?,
-                Failure::Integrity,
-            )?;
-            integer(
-                value.field("remaining_ms")?,
-                1,
-                if mutation { 7_200_000 } else { 30_000 },
-            )
-        }
-        "IssuerResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|busy|refused|bound|unsupported-version|failed|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("objects", "?IssuerObjects"),
-                ("issuer", "?IssuerFact"),
-                ("services", "?unobserved|not-ready"),
-                ("failure", "?failure"),
-            ],
-        ),
         "RegistryAuthOrigins" => object(
             value,
             &[
@@ -1680,71 +1436,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
             &[
                 ("state", "unobservable|active|inactive|absent"),
                 ("generation", "nonce"),
-            ],
-        ),
-        "RegistryAuthExpected" => object(
-            value,
-            &[
-                ("secret", "?uid"),
-                ("registration", "?IssuerExpectedRegistration"),
-            ],
-        ),
-        "RegistryAuthPreflight" => object(
-            value,
-            &[
-                ("objects", "RegistryAuthObjects"),
-                ("registration", "IssuerRegistration"),
-                ("signing", "RegistryAuthSigning"),
-            ],
-        ),
-        "RegistryAuthHeader" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-registry-auth"),
-                    ("version", "version"),
-                    (
-                        "action",
-                        "inspect-objects|create-object|register-input|activate",
-                    ),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("recipe", "RegistryAuthRecipe"),
-                    ("expected", "RegistryAuthExpected"),
-                    ("resource", "?Resource"),
-                    ("preflight", "?RegistryAuthPreflight"),
-                    ("projection", "?Projection"),
-                ],
-            )?;
-            let action = value.field("action")?;
-            let mutation = !action.equals("inspect-objects")?;
-            require(
-                value.field("resource")?.is_null() != mutation
-                    && value.field("preflight")?.is_null() != mutation
-                    && value.field("projection")?.is_null() != action.equals("register-input")?,
-                Failure::Integrity,
-            )?;
-            integer(
-                value.field("remaining_ms")?,
-                1,
-                if mutation { 7_200_000 } else { 30_000 },
-            )
-        }
-        "RegistryAuthResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|busy|refused|bound|unsupported-version|failed|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("objects", "?RegistryAuthObjects"),
-                ("registration", "?IssuerRegistration"),
-                ("signing", "?RegistryAuthSigning"),
-                ("services", "?unobserved|not-ready"),
-                ("failure", "?failure"),
             ],
         ),
         "RegistryTokenOriginList" => array(value, "RegistryServiceOrigin", 5, 5),
@@ -1935,16 +1626,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("profile_sha256", "hash"),
             ],
         ),
-        "RegistryTokenExpectedObjects" => array(value, "?uid", 5, 5),
-        "RegistryTokenExpected" => object(
-            value,
-            &[
-                ("objects", "RegistryTokenExpectedObjects"),
-                ("certificate", "?hash"),
-                ("configuration", "?hash"),
-                ("principals", "?RegistryTokenPrincipals"),
-            ],
-        ),
         "RegistryTokenObject" => object(
             value,
             &[
@@ -1965,13 +1646,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
             &[
                 ("class", "absent|owned|owned-drifted|foreign|unobservable"),
                 ("activation", "?inactive|active"),
-            ],
-        ),
-        "RegistryTokenConfigMap" => object(
-            value,
-            &[
-                ("configmap", "unobservable|absent|drifted|base|switched"),
-                ("configuration_sha256", "?hash"),
             ],
         ),
         "RegistryTokenRegistry" => object(
@@ -2007,108 +1681,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                     "?unobservable|daemonset|absent|pods|failed|pending|starting",
                 ),
                 ("pods", "RegistryTokenPods"),
-            ],
-        ),
-        "RegistryTokenApi" => object(
-            value,
-            &[
-                ("objects", "RegistryTokenObjects"),
-                ("registry", "RegistryTokenConfigMap"),
-            ],
-        ),
-        "RegistryTokenPrincipalsApi" => object(
-            value,
-            &[
-                ("objects", "RegistryTokenObjects"),
-                ("principals", "RegistryTokenPrincipalFacts"),
-                ("registry", "RegistryTokenConfigMap"),
-            ],
-        ),
-        "RegistryTokenPreflight" => {
-            if value.raw().starts_with(b"{\"generation\":") {
-                check(value, "RegistryServiceHost")
-            } else {
-                check(value, "RegistryTokenApi")
-                    .or_else(|_| check(value, "RegistryTokenPrincipalsApi"))
-            }
-        }
-        "RegistryTokenHeader" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-registry-token"),
-                    ("version", "version-2"),
-                    (
-                        "action",
-                        "inspect-host|import-image|inspect-objects|create-object|configure-token|switch-registry|configure-principals",
-                    ),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("recipe", "RegistryTokenRecipe"),
-                    ("expected", "RegistryTokenExpected"),
-                    ("resource", "?Resource"),
-                    ("preflight", "?RegistryTokenPreflight"),
-                    ("object_ordinal", "?uint"),
-                    ("probe", "bool"),
-                    ("member", "?Member"),
-                ],
-            )?;
-            let action = value.field("action")?;
-            let create = action.equals("create-object")?;
-            let import = action.equals("import-image")?;
-            require(
-                value.field("member")?.is_null() != (import || action.equals("inspect-host")?)
-                    && value.field("recipe")?.optional("storage_member")?.is_none(),
-                Failure::Integrity,
-            )?;
-            let mutation = !(action.equals("inspect-host")? || action.equals("inspect-objects")?);
-            let preflight = value.field("preflight")?;
-            let ordinal = value.field("object_ordinal")?;
-            let principals = action.equals("configure-principals")?;
-            require(
-                value.field("resource")?.is_null() != mutation
-                    && preflight.is_null() != mutation
-                    && (!mutation || preflight.raw().starts_with(b"{\"generation\":") == import)
-                    && (!mutation
-                        || preflight
-                            .raw()
-                            .windows(14)
-                            .any(|w| w == b"\"principals\":[")
-                            == principals)
-                    && ordinal.is_null() != create,
-                Failure::Integrity,
-            )?;
-            if create {
-                integer(ordinal, 1, 5)?;
-            }
-            integer(
-                value.field("remaining_ms")?,
-                1,
-                if mutation { 7_200_000 } else { 30_000 },
-            )
-        }
-        "RegistryTokenResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|busy|refused|bound|unsupported-version|failed|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("generation", "?ready|not-ready"),
-                ("image", "?ready|conflicting|not-ready|unobservable"),
-                ("runtime", "?ready|not-ready"),
-                ("objects", "?RegistryTokenObjects"),
-                ("signing", "?RegistryTokenSigningFact"),
-                ("token", "?RegistryTokenProcess"),
-                ("registry", "?RegistryTokenRegistry"),
-                ("nodes", "?RegistryStorageNodes"),
-                ("enforcement", "?RegistryTokenEnforcementList"),
-                ("principals", "?RegistryTokenPrincipalFacts"),
-                ("grants", "?RegistryTokenGrants"),
-                ("failure", "?failure"),
             ],
         ),
         "RegistryReplicationMember" => object(
@@ -2170,15 +1742,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("profile_sha256", "hash"),
             ],
         ),
-        "RegistryReplicationExpectedObjects" => array(value, "?uid", 2, 2),
-        "RegistryReplicationExpected" => object(
-            value,
-            &[
-                ("objects", "RegistryReplicationExpectedObjects"),
-                ("device", "?name"),
-                ("writer_generation", "?counter"),
-            ],
-        ),
         "RegistryReplicationCompletion" => object(
             value,
             &[
@@ -2238,81 +1801,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("uid", "?uid"),
                 ("generation", "?uint"),
                 ("process", "RegistryReplicationProcess"),
-            ],
-        ),
-        "RegistryReplicationApi" => object(
-            value,
-            &[
-                ("objects", "RegistryReaderObjects"),
-                ("writer", "RegistryReplicationWriter"),
-            ],
-        ),
-        "RegistryReplicationPreflight" => {
-            if value.raw().starts_with(b"{\"objects\":") {
-                check(value, "RegistryReplicationApi")
-            } else {
-                check(value, "RegistryReplicationFact")
-            }
-        }
-        "RegistryReplicationHeader" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-registry-replication"),
-                    ("version", "version"),
-                    (
-                        "action",
-                        "inspect-replication|create-replication|create-replica|configure-replication|scan-replica|revert-replica|remove-device|stop-replication|inspect-objects|create-object|configure-reader|stop-writer|start-writer",
-                    ),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("wait_ms", "?uint"),
-                    ("recipe", "RegistryReplicationRecipe"),
-                    ("expected", "RegistryReplicationExpected"),
-                    ("resource", "?Resource"),
-                    ("preflight", "?RegistryReplicationPreflight"),
-                    ("member", "?name"),
-                ],
-            )?;
-            let action = value.field("action")?;
-            let read = action.equals("inspect-replication")? || action.equals("inspect-objects")?;
-            let host = action.equals("inspect-replication")?
-                || action.equals("create-replication")?
-                || action.equals("create-replica")?
-                || action.equals("configure-replication")?
-                || action.equals("scan-replica")?
-                || action.equals("revert-replica")?
-                || action.equals("remove-device")?
-                || action.equals("stop-replication")?;
-            require(
-                value.field("resource")?.is_null() == read
-                    && value.field("member")?.is_null() != host,
-                Failure::Integrity,
-            )?;
-            integer(
-                value.field("remaining_ms")?,
-                1,
-                if read { 30_000 } else { 7_200_000 },
-            )
-        }
-        "RegistryReplicationResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|busy|refused|bound|unsupported-version|failed|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("replication", "?RegistryReplicationFact"),
-                ("objects", "?RegistryReaderObjects"),
-                ("readers", "?RegistryReplicationPods"),
-                ("tokens", "?RegistryReplicationPods"),
-                ("writer", "?RegistryReplicationWriter"),
-                ("node", "?RegistryStorageNodes"),
-                ("cordoned", "?bool"),
-                ("failure", "?failure"),
             ],
         ),
         "DeliveryMember" => object(
@@ -2440,41 +1928,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("log", "?DeliveryLog"),
             ],
         ),
-        "DeliveryHeader" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-delivery"),
-                    ("version", "version"),
-                    (
-                        "action",
-                        "inspect-images|check-closure|pull-image|pin-image|unpin-image|read-origin-log",
-                    ),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("wait_ms", "?uint"),
-                    ("recipe", "DeliveryHeaderRecipe"),
-                    ("expected", "Public"),
-                    ("resource", "null"),
-                    ("preflight", "null"),
-                    ("member", "name"),
-                ],
-            )?;
-            let action = value.field("action")?;
-            let read = action.equals("inspect-images")?
-                || action.equals("check-closure")?
-                || action.equals("read-origin-log")?;
-            integer(
-                value.field("remaining_ms")?,
-                1,
-                if read { 30_000 } else { 7_200_000 },
-            )
-        }
-        "DeliveryHeaderRecipe" => match value.optional("api_server")? {
-            Some(_) => check(value, "ReleaseRecipe"),
-            None => check(value, "DeliveryRecipe"),
-        },
         "ReleaseChunk" => object(
             value,
             &[("first", "uint"), ("count", "counter"), ("sha256", "hash")],
@@ -2608,245 +2061,43 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("presence", "?ReleasePresence"),
             ],
         ),
-        "ReleaseHeader" => {
-            object(
+        "ResetObservationFacts" => match value.optional("delete_sha256")? {
+            Some(_) => object(
                 value,
                 &[
-                    ("protocol", "=broil-k3s-release"),
-                    ("version", "version"),
-                    (
-                        "action",
-                        "discover-kinds|apply-objects|inspect-workloads|observe-release",
-                    ),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("wait_ms", "?uint"),
-                    ("recipe", "ReleaseRecipe"),
-                    ("expected", "Public"),
+                    ("delete_sha256", "hash"),
+                    ("keep_sha256", "hash"),
+                    ("namespaces", "uint"),
+                    ("objects", "uint"),
                 ],
-            )?;
-            let mutation = value.field("action")?.equals("apply-objects")?;
-            integer(
-                value.field("remaining_ms")?,
-                1,
-                if mutation { 7_200_000 } else { 30_000 },
-            )
-        }
-        "ReleaseResult" => object(
+            ),
+            None => check(value, "ResetFact"),
+        },
+        "ResetRecipe" => object(
             value,
             &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|busy|refused|bound|unsupported-version|failed|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("kinds", "?ReleaseKindFacts"),
-                ("objects", "?ReleaseObjectFacts"),
-                ("secrets", "?ReleaseSecretFacts"),
-                ("workloads", "?ReleaseWorkloads"),
-                ("pods", "?ReleasePods"),
-                ("presence", "?ReleasePresence"),
-                ("failure", "?failure"),
+                ("scope", "Scope"),
+                ("owner", "nonce"),
+                ("operation", "operation"),
+                ("cluster", "Cluster"),
+                ("api_server", "Member"),
+                ("delete_sha256", "hash"),
+                ("keep_sha256", "hash"),
+                ("version", "version"),
+                ("profile_sha256", "hash"),
+            ],
+        ),
+        "ResetFact" => object(
+            value,
+            &[
+                ("namespaces", "?Public"),
+                ("objects", "?Public"),
+                ("deleted", "?Public"),
+                ("pending", "?Public"),
             ],
         ),
         "ReleaseSettledHook" => object(value, &[("name", "name"), ("outcome", "=unknown")]),
         "ReleaseSettledHooks" => array(value, "ReleaseSettledHook", 1, 16),
-        "DeliveryResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|busy|refused|bound|unsupported-version|failed|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("node", "?DeliveryNode"),
-                ("images", "?DeliveryImageFacts"),
-                ("closure", "?DeliveryClosure"),
-                ("log", "?DeliveryLog"),
-                ("failure", "?failure"),
-            ],
-        ),
-        "NodeAccessRecipe" => object(
-            value,
-            &[
-                ("scope", "Scope"),
-                ("owner", "nonce"),
-                ("operation", "operation"),
-                ("cluster", "Cluster"),
-                ("member", "Member"),
-                ("first_server", "Member"),
-                ("version", "name"),
-                ("profile_sha256", "hash"),
-                ("api_endpoint", "api-endpoint"),
-            ],
-        ),
-        "NodeAccessHeader" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-node"),
-                    ("version", "version"),
-                    ("action", "=access"),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "uint"),
-                    ("recipe", "NodeAccessRecipe"),
-                    ("mode", "check|export"),
-                ],
-            )?;
-            integer(value.field("remaining_ms")?, 1, 30000)
-        }
-        "NodeViewRecipe" => object(
-            value,
-            &[
-                ("scope", "Scope"),
-                ("owner", "nonce"),
-                ("operation", "operation"),
-                ("cluster", "Cluster"),
-                ("member", "Member"),
-                ("first_server", "Member"),
-                ("version", "name"),
-                ("profile_sha256", "hash"),
-            ],
-        ),
-        "NodeViewHeader" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-node"),
-                    ("version", "version"),
-                    ("action", "=view"),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "uint"),
-                    ("recipe", "NodeViewRecipe"),
-                    ("query", "api|nodes|workloads|services"),
-                    ("limit", "uint"),
-                ],
-            )?;
-            integer(value.field("remaining_ms")?, 1, 30000)?;
-            integer(
-                value.field("limit")?,
-                1,
-                if value.field("query")?.equals("api")? {
-                    1
-                } else {
-                    1000
-                },
-            )
-        }
-        "NodeViewResult" => {
-            object(
-                value,
-                &[
-                    ("kind", "=result"),
-                    ("status", "ok|refused|busy|bound|unsupported-version"),
-                    ("failure", "?failure"),
-                    ("data", "?NodeViewData"),
-                    ("truncated", "bool"),
-                ],
-            )?;
-            require(
-                value.field("status")?.equals("ok")? == value.field("failure")?.is_null(),
-                Failure::Integrity,
-            )
-        }
-        "NodeViewData" => {
-            if value.optional("api")?.is_some() {
-                object(
-                    value,
-                    &[
-                        ("api", "ready|not-ready|unobserved"),
-                        ("datastore", "ready|not-ready|unobserved"),
-                    ],
-                )
-            } else {
-                object(value, &[("items", "ViewItems")])
-            }
-        }
-        "ViewItems" => array(value, "ViewItem", 0, 1000),
-        "ViewStrings" => array(value, "text", 0, 4096),
-        "ViewRoles" => array(value, "server|agent", 1, 1),
-        "ViewItem" => {
-            if value.optional("version")?.is_some() {
-                object(
-                    value,
-                    &[
-                        ("name", "name"),
-                        ("uid", "uid"),
-                        ("version", "name"),
-                        ("ready", "bool"),
-                        ("roles", "ViewRoles"),
-                        ("labels", "ViewStrings"),
-                        ("taints", "ViewStrings"),
-                    ],
-                )
-            } else if value.optional("kind")?.is_some() {
-                object(
-                    value,
-                    &[
-                        ("kind", "Pod|Deployment|StatefulSet|DaemonSet|Job"),
-                        ("namespace", "name"),
-                        ("name", "name"),
-                        ("uid", "uid"),
-                        ("generation", "?uint"),
-                        ("observed_generation", "?uint"),
-                        ("owner", "?ViewController"),
-                        ("phase", "?Pending|Running|Succeeded|Failed|Unknown"),
-                        ("desired", "?uint"),
-                        ("ready", "?uint"),
-                        ("available", "?uint"),
-                        ("succeeded", "?uint"),
-                        ("failed", "?uint"),
-                    ],
-                )
-            } else {
-                object(
-                    value,
-                    &[
-                        ("namespace", "name"),
-                        ("name", "name"),
-                        ("uid", "uid"),
-                        ("type", "ClusterIP|NodePort|LoadBalancer|ExternalName"),
-                        ("ports", "ViewPorts"),
-                        ("cluster_ips", "ViewStrings"),
-                        ("external_ips", "ViewStrings"),
-                        ("load_balancer", "ViewAddresses"),
-                    ],
-                )
-            }
-        }
-        "ViewController" => object(value, &[("kind", "name"), ("name", "name"), ("uid", "uid")]),
-        "ViewPorts" => array(value, "ViewPort", 0, 4096),
-        "ViewPort" => {
-            object(
-                value,
-                &[
-                    ("name", "?name"),
-                    ("protocol", "TCP|UDP|SCTP"),
-                    ("port", "uint"),
-                    ("target_port", "ViewTargetPort"),
-                    ("node_port", "?uint"),
-                ],
-            )?;
-            integer(value.field("port")?, 1, 65535)?;
-            if !value.field("node_port")?.is_null() {
-                integer(value.field("node_port")?, 1, 65535)?;
-            }
-            Ok(())
-        }
-        "ViewTargetPort" => {
-            if value.number().is_ok() {
-                integer(value, 1, 65535)
-            } else {
-                text(value, |s| !s.is_empty())
-            }
-        }
-        "ViewAddresses" => array(value, "ViewAddress", 0, 4096),
-        "ViewAddress" => object(value, &[("ip", "?name"), ("hostname", "?name")]),
         "RestartRecipe" => object(
             value,
             &[
@@ -2896,16 +2147,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("profile_sha256", "hash"),
             ],
         ),
-        "MemberExpected" => object(
-            value,
-            &[
-                ("node_uid", "?uid"),
-                ("pods", "?MemberEvictPods"),
-                ("after", "?MemberCursor"),
-                ("view", "?classify|wait|remaining"),
-            ],
-        ),
-        "MemberEvictPods" => array(value, "MemberCursor", 1, 32),
         "ConfigureRecipe" => object(
             value,
             &[
@@ -2973,11 +2214,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
             ],
         ),
         "NodeRegistryGeneration" => object(value, &[("id", "uid"), ("generation", "nonce")]),
-        "NodeExpectation" => match value.optional("registries")? {
-            Some(_) => object(value, &[("registries", "NodeRegistryEntries")]),
-            None if value.optional("pods")?.is_some() => check(value, "MemberExpected"),
-            None => check(value, "NodeExpected"),
-        },
         "NodePlan" => object(
             value,
             &[
@@ -2998,101 +2234,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
         ),
         "NodeWaves" => array(value, "NodeWave", 0, 128),
         "NodeWave" => array(value, "name", 1, 16),
-        "NodeExpected" => object(
-            value,
-            &[
-                ("member", "name"),
-                ("node_uid", "uid"),
-                ("labels", "?NodeEntries"),
-                ("taints", "?NodeEntries"),
-                ("lease_after_ms", "uint"),
-            ],
-        ),
-        "NodeHeader" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-node"),
-                    ("version", "version"),
-                    (
-                        "action",
-                        "inspect-member|observe-node|restart|configure-registries|cordon|\
-                         uncordon|observe-drain|evict|delete-node|stop-member|start-member",
-                    ),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("recipe", "NodeRecipe"),
-                    ("expected", "?NodeExpectation"),
-                    ("wait_ms", "?uint"),
-                ],
-            )?;
-            let action = value.field("action")?;
-            let member = value.field("recipe")?.optional("participants")?.is_some()
-                || action.equals("start-member")?
-                    && value.field("recipe")?.optional("schema")?.is_some();
-            let tags = [
-                "cordon",
-                "uncordon",
-                "observe-drain",
-                "evict",
-                "delete-node",
-                "stop-member",
-                "start-member",
-            ];
-            let mut tagged = None;
-            for tag in tags {
-                if action.equals(tag)? {
-                    tagged = Some(tag);
-                }
-            }
-            if member || tagged.is_some() {
-                let expected = value.field("expected")?;
-                let evict = tagged == Some("evict");
-                require(
-                    member
-                        && tagged.is_some()
-                        && !expected.is_null()
-                        && expected.optional("pods")?.is_some()
-                        && expected.field("pods")?.is_null() != evict
-                        && value.field("wait_ms")?.is_null(),
-                    Failure::Integrity,
-                )?;
-                return integer(
-                    value.field("remaining_ms")?,
-                    1,
-                    if tagged == Some("observe-drain") {
-                        30_000
-                    } else {
-                        7_200_000
-                    },
-                );
-            }
-            let observe = action.equals("observe-node")?;
-            let configure = value.field("recipe")?.optional("registries")?.is_some();
-            let listed = configure && action.equals("inspect-member")?;
-            let expected = value.field("expected")?;
-            let entries = !expected.is_null() && expected.optional("registries")?.is_some();
-            require(
-                expected.is_null() != (observe || listed)
-                    && entries == listed
-                    && value.field("wait_ms")?.is_null() != observe
-                    && (configure || !action.equals("configure-registries")?),
-                Failure::Integrity,
-            )?;
-            if observe {
-                integer(value.field("wait_ms")?, 25_000, 25_000)?;
-            }
-            integer(
-                value.field("remaining_ms")?,
-                1,
-                if action.equals("restart")? || action.equals("configure-registries")? {
-                    7_200_000
-                } else {
-                    30_000
-                },
-            )
-        }
         "NodeUnit" => object(
             value,
             &[
@@ -3119,22 +2260,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("api", "ready|not-ready|unobserved"),
                 ("etcd", "ready|not-ready|unobserved"),
                 ("ready", "bool"),
-            ],
-        ),
-        "NodeResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|busy|refused|bound|unsupported-version|failed|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("unit", "?NodeUnit"),
-                ("guard", "?pass|fail"),
-                ("node", "?NodeFacts"),
-                ("member", "?MemberNode"),
-                ("failure", "?failure"),
             ],
         ),
         "MemberNode" => object(
@@ -3246,57 +2371,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("issued", "?CertificateIssued"),
             ],
         ),
-        "CertificatePreflight" => object(
-            value,
-            &[
-                ("objects", "CertificateObjects"),
-                ("certificate", "CertificateFact"),
-            ],
-        ),
-        "CertificateHeader" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-certificate"),
-                    ("version", "version"),
-                    ("action", "inspect-objects|create-object"),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("recipe", "CertificateRecipe"),
-                    ("expected", "CertificateExpected"),
-                    ("resource", "?Resource"),
-                    ("preflight", "?CertificatePreflight"),
-                ],
-            )?;
-            let mutation = value.field("action")?.equals("create-object")?;
-            require(
-                value.field("resource")?.is_null() != mutation
-                    && value.field("preflight")?.is_null() != mutation,
-                Failure::Integrity,
-            )?;
-            integer(
-                value.field("remaining_ms")?,
-                1,
-                if mutation { 7_200_000 } else { 30_000 },
-            )
-        }
-        "CertificateExpected" => object(value, &[("certificate", "?uid")]),
-        "CertificateResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|busy|refused|bound|unsupported-version|failed|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("objects", "?CertificateObjects"),
-                ("certificate", "?CertificateFact"),
-                ("services", "?ready|not-ready"),
-                ("failure", "?failure"),
-            ],
-        ),
         "RegistryStorageDirectoryOrigin" => object(
             value,
             &[
@@ -3379,22 +2453,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
             ],
         ),
         "RegistryStorageRuntime" => object(value, &[("uid", "uint"), ("gid", "uint")]),
-        "RegistryStorageExpectedDirectory" => object(
-            value,
-            &[
-                ("record_sha256", "hash"),
-                ("directory", "FileIdentity"),
-                ("data", "FileIdentity"),
-                ("fsid", "uint"),
-            ],
-        ),
-        "RegistryStorageExpectedV1" => object(
-            value,
-            &[
-                ("directory", "?RegistryStorageExpectedDirectory"),
-                ("volume", "?uid"),
-            ],
-        ),
         "RegistryStorageAncestor" => {
             object(
                 value,
@@ -3448,52 +2506,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
             &[
                 ("phase", "?name"),
                 ("binding", "pending|reserved|bound|released|failed"),
-            ],
-        ),
-        "RegistryStorageHeader" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-registry-storage"),
-                    ("version", "version-2"),
-                    ("action", "inspect-storage|create-storage|inspect-objects"),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("recipe", "RegistryStorageRecipe"),
-                    ("expected", "?RegistryStorageExpectedDirectory"),
-                    ("resource", "?Resource"),
-                    ("preflight", "?RegistryStorageFact"),
-                    ("member", "?Member"),
-                ],
-            )?;
-            let action = value.field("action")?;
-            let mutation = action.equals("create-storage")?;
-            require(
-                value.field("resource")?.is_null() != mutation
-                    && value.field("preflight")?.is_null() != mutation
-                    && value.field("member")?.is_null() == action.equals("inspect-objects")?
-                    && value.field("recipe")?.optional("storage_member")?.is_none(),
-                Failure::Integrity,
-            )?;
-            integer(
-                value.field("remaining_ms")?,
-                1,
-                if mutation { 7_200_000 } else { 30_000 },
-            )
-        }
-        "RegistryStorageResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|busy|refused|bound|unsupported-version|failed|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("storage", "?RegistryStorageFact"),
-                ("nodes", "?RegistryStorageNodes"),
-                ("failure", "?failure"),
             ],
         ),
         "RegistryServiceOrigin" => object(
@@ -3608,14 +2620,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("profile_sha256", "hash"),
             ],
         ),
-        "RegistryServiceExpectedObjects" => array(value, "?uid", 5, 5),
-        "RegistryServiceExpected" => object(
-            value,
-            &[
-                ("storage", "?RegistryStorageExpectedDirectory"),
-                ("objects", "RegistryServiceExpectedObjects"),
-            ],
-        ),
         "RegistryServiceObject" => object(
             value,
             &[
@@ -3651,92 +2655,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("phase", "?name"),
                 ("binding", "?pending|reserved|bound|released|failed"),
                 ("claim_uid", "?uid"),
-            ],
-        ),
-        "RegistryServiceHost" => object(
-            value,
-            &[
-                ("generation", "ready|not-ready"),
-                ("image", "ready|conflicting|not-ready|unobservable"),
-                ("runtime", "ready|not-ready"),
-            ],
-        ),
-        "RegistryServiceApiFacts" => object(
-            value,
-            &[
-                ("nodes", "RegistryStorageNodes"),
-                ("objects", "RegistryServiceObjects"),
-            ],
-        ),
-        "RegistryServicePreflight" => {
-            if value.raw().starts_with(b"{\"nodes\":") {
-                check(value, "RegistryServiceApiFacts")
-            } else {
-                check(value, "RegistryServiceHost")
-            }
-        }
-        "RegistryServiceHeader" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-registry-service"),
-                    ("version", "version-2"),
-                    (
-                        "action",
-                        "inspect-host|import-image|inspect-objects|create-object",
-                    ),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("recipe", "RegistryServiceRecipe"),
-                    ("expected", "RegistryServiceExpected"),
-                    ("resource", "?Resource"),
-                    ("preflight", "?RegistryServicePreflight"),
-                    ("object_ordinal", "?uint"),
-                    ("member", "?Member"),
-                ],
-            )?;
-            let action = value.field("action")?;
-            let create = action.equals("create-object")?;
-            let mutation = create || action.equals("import-image")?;
-            let host = action.equals("inspect-host")? || action.equals("import-image")?;
-            let preflight = value.field("preflight")?;
-            let ordinal = value.field("object_ordinal")?;
-            require(
-                value.field("resource")?.is_null() != mutation
-                    && preflight.is_null() != mutation
-                    && (!mutation || preflight.raw().starts_with(b"{\"nodes\":") == create)
-                    && ordinal.is_null() != create
-                    && value.field("member")?.is_null() != host
-                    && value.field("recipe")?.optional("storage_member")?.is_none(),
-                Failure::Integrity,
-            )?;
-            if create {
-                integer(ordinal, 1, 5)?;
-            }
-            integer(
-                value.field("remaining_ms")?,
-                1,
-                if mutation { 7_200_000 } else { 30_000 },
-            )
-        }
-        "RegistryServiceResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|busy|refused|bound|unsupported-version|failed|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("generation", "?ready|not-ready"),
-                ("image", "?ready|conflicting|not-ready|unobservable"),
-                ("runtime", "?ready|not-ready"),
-                ("storage", "?RegistryStorageFact"),
-                ("objects", "?RegistryServiceObjects"),
-                ("process", "?RegistryServiceProcess"),
-                ("nodes", "?RegistryStorageNodes"),
-                ("failure", "?failure"),
             ],
         ),
         "RegistryEndpointOriginList" => array(value, "?RegistryServiceOrigin", 3, 3),
@@ -3797,10 +2715,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("profile_sha256", "hash"),
             ],
         ),
-        "RegistryEndpointExpectedObjects" => array(value, "?uid", 3, 3),
-        "RegistryEndpointExpected" => {
-            object(value, &[("objects", "RegistryEndpointExpectedObjects")])
-        }
         "RegistryEndpointObject" => object(
             value,
             &[
@@ -3831,162 +2745,10 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
             ],
         ),
         "RegistryEndpointServedList" => array(value, "RegistryEndpointServed", 1, 128),
-        "RegistryEndpointPreflight" => object(
-            value,
-            &[
-                ("objects", "RegistryEndpointObjects"),
-                ("issued", "RegistryEndpointIssued"),
-            ],
-        ),
-        "RegistryEndpointHeader" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-registry-endpoint"),
-                    ("version", "version"),
-                    ("action", "inspect-objects|create-object"),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("recipe", "RegistryEndpointRecipe"),
-                    ("expected", "RegistryEndpointExpected"),
-                    ("resource", "?Resource"),
-                    ("preflight", "?RegistryEndpointPreflight"),
-                    ("object_ordinal", "?uint"),
-                ],
-            )?;
-            let create = value.field("action")?.equals("create-object")?;
-            let ordinal = value.field("object_ordinal")?;
-            require(
-                value.field("resource")?.is_null() != create
-                    && value.field("preflight")?.is_null() != create
-                    && ordinal.is_null() != create,
-                Failure::Integrity,
-            )?;
-            if create {
-                integer(ordinal, 1, 3)?;
-            }
-            integer(
-                value.field("remaining_ms")?,
-                1,
-                if create { 7_200_000 } else { 30_000 },
-            )
-        }
-        "RegistryEndpointResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|busy|refused|bound|unsupported-version|failed|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("objects", "?RegistryEndpointObjects"),
-                ("issued", "?RegistryEndpointIssued"),
-                ("served", "?RegistryEndpointServedList"),
-                ("failure", "?failure"),
-            ],
-        ),
-        "LifecycleHeader" => {
-            object(
-                value,
-                &[
-                    ("protocol", "=broil-k3s-lifecycle"),
-                    ("version", "version"),
-                    (
-                        "action",
-                        "inspect-installation|activate-server|start-server|observe-server|publish-identity|publish-cluster|prepare-join-source|inspect-owned-server|inspect-join|observe-membership|activate-join|start-join|observe-join|publish-member|inspect-agent|observe-agent-membership|activate-agent|start-agent|observe-agent|publish-agent",
-                    ),
-                    ("request_id", "nonce"),
-                    ("binding", "Binding"),
-                    ("remaining_ms", "counter"),
-                    ("payload", "Public"),
-                ],
-            )?;
-            let action = value.field("action")?.text()?;
-            let source = action.get() == b"prepare-join-source";
-            let join = matches!(
-                action.get(),
-                b"inspect-owned-server"
-                    | b"inspect-join"
-                    | b"observe-membership"
-                    | b"activate-join"
-                    | b"start-join"
-                    | b"observe-join"
-                    | b"publish-member"
-            );
-            let agent = matches!(
-                action.get(),
-                b"inspect-agent"
-                    | b"observe-agent-membership"
-                    | b"activate-agent"
-                    | b"start-agent"
-                    | b"observe-agent"
-                    | b"publish-agent"
-            );
-            check(
-                value.field("payload")?,
-                if source {
-                    "LifecycleSourcePayload"
-                } else if action.get() == b"observe-agent-membership" {
-                    "AgentSourcePayload"
-                } else if agent {
-                    "AgentLifecyclePayload"
-                } else if join {
-                    "JoinLifecyclePayload"
-                } else {
-                    "LifecyclePayload"
-                },
-            )?;
-            let mutation = !matches!(
-                action.get(),
-                b"inspect-installation"
-                    | b"observe-server"
-                    | b"inspect-owned-server"
-                    | b"inspect-join"
-                    | b"observe-membership"
-                    | b"observe-join"
-                    | b"inspect-agent"
-                    | b"observe-agent-membership"
-                    | b"observe-agent"
-            );
-            integer(
-                value.field("remaining_ms")?,
-                1,
-                if mutation { 7_200_000 } else { 30_000 },
-            )?;
-            let publishes = matches!(
-                action.get(),
-                b"publish-identity" | b"publish-cluster" | b"publish-member" | b"publish-agent"
-            );
-            if source {
-                Ok(())
-            } else {
-                require(
-                    value.field("payload")?.field("identity")?.is_null() != publishes,
-                    Failure::Integrity,
-                )?;
-                if join {
-                    require(
-                        value.field("payload")?.field("membership")?.is_null()
-                            != (action.get() == b"publish-member"),
-                        Failure::Integrity,
-                    )?;
-                }
-                if agent {
-                    require(
-                        value.field("payload")?.field("agent_view")?.is_null()
-                            != matches!(action.get(), b"observe-agent" | b"publish-agent"),
-                        Failure::Integrity,
-                    )?;
-                }
-                Ok(())
-            }
-        }
         "Installation" => object(
             value,
             &[
-                ("class", "absent|activated|started|owned|foreign"),
+                ("class", "absent|activating|activated|started|owned|foreign"),
                 ("publication_state", "unpublished|interrupted|published"),
                 ("operation", "?operation"),
                 ("attempt", "?nonce"),
@@ -3997,56 +2759,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("unit_sha256", "?hash"),
                 ("guard_sha256", "?hash"),
                 ("identity", "?LifecycleIdentity"),
-            ],
-        ),
-        "LifecycleResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|failed|refused|bound|busy|unsupported-version|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("installation", "?Installation"),
-                ("readiness", "?Readiness"),
-                ("identity", "?LifecycleIdentity"),
-                ("failure", "?failure"),
-                ("detail", "?assets|input"),
-            ],
-        ),
-        "JoinLifecycleResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|failed|refused|bound|busy|unsupported-version|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("installation", "?Installation"),
-                ("readiness", "?Readiness"),
-                ("identity", "?LifecycleIdentity"),
-                ("membership", "?Membership"),
-                ("failure", "?failure"),
-                ("detail", "?assets|input"),
-            ],
-        ),
-        "AgentLifecycleResult" => object(
-            value,
-            &[
-                ("kind", "=result"),
-                (
-                    "status",
-                    "ok|failed|refused|bound|busy|unsupported-version|unknown",
-                ),
-                ("terminal", "?Terminal"),
-                ("installation", "?Installation"),
-                ("readiness", "?Readiness"),
-                ("identity", "?LifecycleIdentity"),
-                ("agent_view", "?AgentView"),
-                ("failure", "?failure"),
-                ("detail", "?assets|input"),
             ],
         ),
         "Transport" => object(
@@ -4068,13 +2780,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("services", "unobserved|ready|not-ready|unknown"),
                 ("storage", "unobserved|ready|not-ready|unknown"),
                 ("publication", "unobserved|ready|not-ready|unknown"),
-            ],
-        ),
-        "Recovery" => object(
-            value,
-            &[
-                ("choice", "observe|retry|operator-recovery|none"),
-                ("proposal", "?Proposal"),
             ],
         ),
         "Proposal" => object(value, &[("decision", "Decision"), ("digest", "approval")]),
@@ -4135,22 +2840,11 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 Failure::Integrity,
             )
         }
-        "Nonces" => array(value, "nonce", 0, 1024),
-        "Hashes" => array(value, "hash", 0, 1024),
         "Steps" => array(value, "step", 1, 1024),
         "Sequences" => array(value, "sequence", 0, 4096),
-        "Seals" => array(value, "SealEntry", 1, 128),
-        "SealEntry" => object(
-            value,
-            &[
-                ("machine", "name"),
-                ("generation", "counter"),
-                ("seal_sha256", "hash"),
-            ],
-        ),
         "Source" => object(
             value,
-            &[("kind", "controller|receiver"), ("machine", "?name")],
+            &[("kind", "controller|host|receiver"), ("machine", "?name")],
         ),
         "Public" => public(value),
         "Consumer" => object(
@@ -4236,98 +2930,6 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("completed_ms", "uint"),
             ],
         ),
-        "Claim" => object(
-            value,
-            &[
-                ("schema", "version"),
-                ("kind", "=machine-claim"),
-                ("scope", "Scope"),
-                ("owner", "nonce"),
-                ("member", "Member"),
-                ("participants_sha256", "hash"),
-                ("generation", "counter"),
-                ("active_attempt", "?nonce"),
-                ("root_identity", "FileIdentity"),
-                ("lock_identity", "FileIdentity"),
-            ],
-        ),
-        "Reservation" => object(
-            value,
-            &[
-                ("schema", "version"),
-                ("kind", "=reservation"),
-                ("binding", "Binding"),
-                ("state", "reserved|active|sealed|retired"),
-                ("members", "Members"),
-                ("dispatches", "Nonces"),
-                ("seal_sha256", "?hash"),
-                ("retirement_sha256", "?hash"),
-            ],
-        ),
-        "Intent" => object(
-            value,
-            &[
-                ("schema", "version"),
-                ("kind", "=intent"),
-                ("binding", "Binding"),
-                ("action", "action"),
-                ("payload_sha256", "hash"),
-                ("admitted_ms", "uint"),
-            ],
-        ),
-        "Seal" => object(
-            value,
-            &[
-                ("schema", "version"),
-                ("kind", "=seal"),
-                ("binding", "Binding"),
-                ("dispatches", "Nonces"),
-                ("terminal_sha256s", "Hashes"),
-                ("sealed_ms", "uint"),
-            ],
-        ),
-        "Retirement" => object(
-            value,
-            &[
-                ("schema", "version"),
-                ("kind", "=retirement"),
-                ("binding", "Binding"),
-                ("seals", "Seals"),
-                ("next_generation", "counter"),
-                ("retired_ms", "uint"),
-            ],
-        ),
-        "Grant" => object(
-            value,
-            &[
-                ("schema", "version"),
-                ("kind", "=credential-grant"),
-                ("binding", "Binding"),
-                ("action", "credential"),
-                ("admission_sha256", "hash"),
-                ("selection_sha256", "hash"),
-                ("resource", "Resource"),
-            ],
-        ),
-        "Ownership" => object(
-            value,
-            &[
-                ("schema", "version"),
-                ("owner", "nonce"),
-                ("scope", "PublicScope"),
-                ("machine", "PublicMember"),
-                ("cluster", "?Cluster"),
-                ("data", "?FileIdentity"),
-            ],
-        ),
-        "PublicScope" => object(
-            value,
-            &[
-                ("project", "path"),
-                ("environment", "name"),
-                ("target", "uid"),
-            ],
-        ),
         "PublicMember" => object(
             value,
             &[
@@ -4337,66 +2939,48 @@ fn check(value: Private<'_>, kind: &str) -> Result<()> {
                 ("node_uid", "?uid"),
             ],
         ),
-        "ResourceWitness" => object(
+        "RecreatedRelease" => object(
             value,
             &[
-                ("resource", "Resource"),
-                ("identity", "?ResourceIdentity"),
-                ("inactive", "?bool"),
+                ("application", "?name"),
+                ("environment", "?name"),
+                ("records", "counter"),
             ],
         ),
-        "Identity" => object(
+        "RecreatedReleases" => array(value, "RecreatedRelease", 0, 4096),
+        "RecreatedDeleted" => object(
             value,
             &[
-                ("member", "Member"),
-                ("cluster", "?Cluster"),
-                ("readiness", "Readiness"),
+                ("operations", "uint"),
+                ("owner", "?nonce"),
+                ("releases", "RecreatedReleases"),
             ],
         ),
-        "Response" => object(
+        "Recreated" => object(
             value,
             &[
-                ("version", "version"),
-                (
-                    "status",
-                    "ok|absent|busy|refused|bound|unsupported-version|failed|unknown",
-                ),
-                ("data", "Data"),
+                ("approval", "approval"),
+                ("created_ms", "uint"),
+                ("deleted", "RecreatedDeleted"),
             ],
         ),
-        "Data" => {
-            let mut fields = vec![
-                ("claim", "?Claim"),
-                ("reservation", "?Reservation"),
-                ("terminal", "?Terminal"),
-                ("seal", "?Seal"),
-                ("retirement", "?Retirement"),
-                ("ownership", "?Ownership"),
-                ("resource", "?ResourceWitness"),
-                ("identity", "?Identity"),
-                ("failure", "?failure"),
-            ];
-            if value.optional("history")?.is_some() {
-                fields.push(("history", "?HostHistoryReply"));
-            }
-            object(value, &fields)
-        }
-        "HostHistoryReply" => object(
-            value,
-            &[("attempts", "uint"), ("checkpoint", "HostHistory")],
-        ),
-        "HostHistory" => object(
+        "RecreateTrash" => object(value, &[("target", "?trash"), ("releases", "?trash")]),
+        "recreate-deletion" => object(
             value,
             &[
                 ("schema", "version"),
-                ("kind", "=host-history"),
+                ("kind", "=recreate-deletion"),
                 ("scope", "Scope"),
-                ("owner", "nonce"),
-                ("attempts_removed", "uint"),
-                ("watermark_sequence", "uint"),
-                ("chain_sha256", "hash"),
+                ("owner", "?nonce"),
+                ("approval", "approval"),
+                ("config_sha256", "?hash"),
+                ("operations", "uint"),
+                ("releases", "RecreatedReleases"),
+                ("trash", "RecreateTrash"),
+                ("recorded_ms", "uint"),
             ],
         ),
+        "trash" => text(value, |s| s.strip_prefix(".trash-").is_some_and(nonce)),
         "Event" => event(value),
         "owner" | "request" | "attempt" | "step-record" | "observation" => record(value, kind),
         _ => Err(Failure::Integrity),
@@ -4431,15 +3015,25 @@ fn event(value: Private<'_>) -> Result<()> {
             ("state", "absent|reserved|active|sealed|retired|unknown"),
             ("receipt_sha256", "?hash"),
         ],
-        "recovery" => &[
+        "recovery" if value.optional("proposal")?.is_some() => &[
             ("choice", "observe|retry|operator-recovery|none"),
             ("proposal", "?Proposal"),
         ],
-        "failure" => &[
+        "recovery" => &[("choice", "none|rerun"), ("command", "?command")],
+        "failure" if value.optional("completion_unknown")?.is_some() => &[
             ("failure", "?failure"),
             ("outcome", "outcome"),
             ("completion_unknown", "bool"),
             ("cleanup_unknown", "bool"),
+        ],
+        "failure" => &[
+            ("failure", "?failure"),
+            ("outcome", "failed|cancelled|interrupted"),
+        ],
+        "host" => &[
+            ("member", "Member"),
+            ("procedure", "procedure"),
+            ("facts", "Public"),
         ],
         "bootstrap-recipe" => &[("recipe", "BootstrapRecipe")],
         "bootstrap-host" => &[("member", "Member"), ("facts", "HostFacts")],
@@ -4483,6 +3077,15 @@ fn event(value: Private<'_>) -> Result<()> {
         ],
         "delivery-recipe" => &[("recipe", "DeliveryRecipe")],
         "release-recipe" => &[("recipe", "ReleaseRecipe")],
+        "reset-recipe" => &[("recipe", "ResetRecipe")],
+        "reset-observation" => &[
+            ("member", "Member"),
+            (
+                "action",
+                "inspect-reset|delete-namespaces|delete-objects|wait-reset",
+            ),
+            ("facts", "ResetObservationFacts"),
+        ],
         "release-observation" => &[
             ("member", "Member"),
             (
@@ -4646,6 +3249,11 @@ fn event(value: Private<'_>) -> Result<()> {
             ("ingress", "?IngressFacts"),
             ("services", "?unobserved|not-ready"),
         ],
+        "addon-observation" => &[
+            ("addons", "AddonRows"),
+            ("services", "ready|not-ready"),
+            ("storage", "ready|not-ready"),
+        ],
         "network-observation" => &[
             ("member", "?Member"),
             ("hosts", "?NetworkHost"),
@@ -4662,7 +3270,7 @@ fn event(value: Private<'_>) -> Result<()> {
         ],
         "lifecycle-installation" => &[
             ("member", "Member"),
-            ("class", "absent|activated|started|owned|foreign"),
+            ("class", "absent|activating|activated|started|owned|foreign"),
             ("publication_state", "unpublished|interrupted|published"),
             ("activation", "?Installation"),
             ("readiness", "Readiness"),
@@ -4690,13 +3298,14 @@ fn record(value: Private<'_>, kind: &str) -> Result<()> {
         value.field("kind")?.equals(stored_kind)?,
         Failure::Integrity,
     )?;
+    let current = kind != "owner" && value.field("schema")?.number()? == 3;
     let mut fields = vec![
         (
             "schema",
-            if kind == "request" {
-                "request-version"
-            } else {
-                "version"
+            match kind {
+                "request" => "request-version",
+                "owner" => "version",
+                _ => "record-version",
             },
         ),
         ("kind", "name"),
@@ -4704,6 +3313,21 @@ fn record(value: Private<'_>, kind: &str) -> Result<()> {
         ("owner", "nonce"),
     ];
     fields.extend_from_slice(match kind {
+        "owner" if value.optional("recreated")?.is_some() => &[
+            ("generation", "nonce"),
+            ("previous_generation", "?nonce"),
+            ("created_ms", "uint"),
+            ("members", "Members"),
+            ("cluster", "?Cluster"),
+            ("resources", "Resources"),
+            ("fingerprints", "Fingerprints"),
+            ("participants_sha256", "hash"),
+            ("lock_identity", "FileIdentity"),
+            ("writer", "?OwnerWriter"),
+            ("removed", "OwnerRemovals"),
+            ("maintained", "bool"),
+            ("recreated", "?Recreated"),
+        ][..],
         "owner" if value.optional("maintained")?.is_some() => &[
             ("generation", "nonce"),
             ("previous_generation", "?nonce"),
@@ -4728,6 +3352,64 @@ fn record(value: Private<'_>, kind: &str) -> Result<()> {
             ("fingerprints", "Fingerprints"),
             ("participants_sha256", "hash"),
             ("lock_identity", "FileIdentity"),
+        ],
+        "request" if current => &[
+            ("operation", "operation"),
+            ("created_ms", "uint"),
+            ("sequence", "counter"),
+            ("action", "uid"),
+            ("members", "Members"),
+            ("cluster", "?Cluster"),
+            ("resources", "Resources"),
+            ("config", "Config"),
+            ("references", "References"),
+            ("fingerprints", "Fingerprints"),
+            ("participants_sha256", "hash"),
+            ("operation_timeout_ms", "counter"),
+            ("step_timeout_ms", "counter"),
+        ],
+        "attempt" if current => &[
+            ("operation", "operation"),
+            ("attempt", "nonce"),
+            ("created_ms", "uint"),
+            ("request_sha256", "hash"),
+        ],
+        "step-record" if current => &[
+            ("operation", "operation"),
+            ("attempt", "nonce"),
+            ("step", "step"),
+            ("created_ms", "uint"),
+            ("action", "step-action"),
+            ("recipient", "?Member"),
+            ("resource", "?Resource"),
+            ("request_sha256", "hash"),
+        ],
+        "observation" if current => &[
+            ("operation", "operation"),
+            ("sequence", "sequence"),
+            ("recorded_ms", "uint"),
+            ("producer_ms", "?uint"),
+            ("source", "Source"),
+            ("attempt", "?nonce"),
+            ("step", "?step"),
+            ("event", "Event"),
+        ],
+        "request" if value.optional("environment")?.is_some() => &[
+            ("operation", "operation"),
+            ("created_ms", "uint"),
+            ("sequence", "counter"),
+            ("action", "uid"),
+            ("members", "Members"),
+            ("cluster", "?Cluster"),
+            ("resources", "Resources"),
+            ("config", "Config"),
+            ("references", "References"),
+            ("consumer", "?Consumer"),
+            ("fingerprints", "Fingerprints"),
+            ("participants_sha256", "hash"),
+            ("operation_timeout_ms", "counter"),
+            ("step_timeout_ms", "counter"),
+            ("environment", "name"),
         ],
         "request" => &[
             ("operation", "operation"),
@@ -4886,14 +3568,6 @@ pub(in crate::k3s) fn decode(bytes: &[u8], kind: &str, limit: usize) -> Result<V
     Ok(value)
 }
 
-fn published(request: &Value) -> Result<bool> {
-    let members = request["members"].as_array().ok_or(Failure::Integrity)?;
-    Ok(members.first().is_some_and(|m| m["role"] == "server")
-        && members
-            .iter()
-            .all(|m| (m["role"] == "server" || m["role"] == "agent") && m["node_uid"].is_string()))
-}
-
 pub(super) fn join_shape(value: &Value) -> Result<()> {
     if value["action"] == "join-server" {
         let members = value["members"].as_array().ok_or(Failure::Integrity)?;
@@ -5034,51 +3708,12 @@ pub(super) fn join_shape(value: &Value) -> Result<()> {
     Ok(())
 }
 
-fn supply_published(request: &Value, machine: &Value) -> Result<bool> {
-    let members = request["members"].as_array().ok_or(Failure::Integrity)?;
-    let unpublished: Vec<_> = members.iter().filter(|m| m["node_uid"].is_null()).collect();
-    Ok(members.first().is_some_and(|m| m["role"] == "server")
-        && members.iter().all(|m| {
-            (m["role"] == "server" || m["role"] == "agent")
-                && (m["node_uid"].is_string() || m["node_uid"].is_null())
-        })
-        && unpublished.len() <= 1
-        && unpublished.iter().all(|m| m["machine"] == *machine))
-}
-
-fn node_registry(request: &Value, r: &Value) -> bool {
-    let text = |value: &Value| value.as_str().unwrap_or("").to_owned();
-    r["kind"] == "node-registry"
-        && r["owner"] == request["owner"]
-        && text(&r["id"]).starts_with("node-registry-")
-        && request["members"]
-            .as_array()
-            .is_some_and(|members| members.iter().any(|m| m["machine"] == r["machine"]))
-        && r["path"]
-            == format!(
-                "/var/lib/broil/k3s/owners/{}/resources/{}/{}",
-                text(&request["owner"]),
-                text(&r["id"]),
-                text(&r["generation"])
-            )
-        && r["namespace"].is_null()
-        && r["name"].is_null()
-        && r["uid"].is_null()
-}
-
-fn leading_assets(request: &Value) -> Option<usize> {
-    let members = request["members"].as_array()?;
-    let positions: Vec<Option<usize>> = request["resources"]
-        .as_array()?
-        .iter()
-        .take_while(|r| r["kind"] == "bootstrap-assets")
-        .map(|r| members.iter().position(|m| m["machine"] == r["machine"]))
-        .collect();
-    (positions.iter().all(Option::is_some) && positions.windows(2).all(|pair| pair[0] < pair[1]))
-        .then_some(positions.len())
-}
-
 fn semantic(value: &Value) -> Result<()> {
+    let current = value["schema"] == 3
+        && matches!(
+            value["kind"].as_str(),
+            Some("request" | "attempt" | "step" | "observation")
+        );
     if value.get("project").is_some()
         && value.get("environment").is_some()
         && value.get("target").is_some()
@@ -5131,8 +3766,20 @@ fn semantic(value: &Value) -> Result<()> {
         )?;
     }
     if value["kind"] == "request" {
-        super::recipe::validate_request(value)?;
-        if value["action"] == "prepare-server-inputs" {
+        require(
+            value.get("environment").is_none()
+                || matches!(
+                    value["action"].as_str(),
+                    Some(
+                        "release-deliver" | "release-retain" | "release-apply" | "release-rollback"
+                    )
+                ),
+            Failure::Integrity,
+        )?;
+        if !current {
+            super::recipe::validate_request(value)?;
+        }
+        if !current && value["action"] == "prepare-server-inputs" {
             let members = value["members"].as_array().ok_or(Failure::Integrity)?;
             let resources = value["resources"].as_array().ok_or(Failure::Integrity)?;
             let binding = &value["consumer"]["projection"]["binding"];
@@ -5178,7 +3825,9 @@ fn semantic(value: &Value) -> Result<()> {
                 Failure::Ownership,
             )?;
         }
-        join_shape(value)?;
+        if !current {
+            join_shape(value)?;
+        }
         require(
             value["fingerprints"]["config_sha256"]
                 == hash("broil-infra-config-v1", &value["config"])?
@@ -5200,7 +3849,7 @@ fn semantic(value: &Value) -> Result<()> {
             Failure::Integrity,
         )?;
     }
-    if value["kind"] == "step" {
+    if value["kind"] == "step" && !current {
         let references = value["payload_observations"]
             .as_array()
             .ok_or(Failure::Integrity)?;
@@ -5232,7 +3881,18 @@ fn semantic(value: &Value) -> Result<()> {
         };
         require(admitted, Failure::Integrity)?;
     }
-    if value["kind"] == "observation" {
+    if value["kind"] == "observation" && current && value["source"]["kind"] == "host" {
+        let event = &value["event"];
+        require(
+            !value["attempt"].is_null()
+                && !value["step"].is_null()
+                && value.get("dispatch").is_none()
+                && value["source"]["machine"].is_string()
+                && (!event["member"].is_object()
+                    || event["member"]["machine"] == value["source"]["machine"]),
+            Failure::Integrity,
+        )?;
+    } else if value["kind"] == "observation" {
         let event = &value["event"];
         match event["type"].as_str() {
             Some(
@@ -5286,6 +3946,7 @@ fn semantic(value: &Value) -> Result<()> {
                 | "replication-recipe"
                 | "delivery-recipe"
                 | "release-recipe"
+                | "reset-recipe"
                 | "restart-recipe",
             ) => require(
                 value["source"]["kind"] == "controller"
@@ -5316,6 +3977,13 @@ fn semantic(value: &Value) -> Result<()> {
                     Failure::Integrity,
                 )?
             }
+            Some("addon-observation") => require(
+                value["source"]["kind"] == "receiver"
+                    && !value["attempt"].is_null()
+                    && !value["step"].is_null()
+                    && !value["dispatch"].is_null(),
+                Failure::Integrity,
+            )?,
             Some("registry-storage-observation") if event.get("nodes").is_some() => require(
                 value["source"]["kind"] == "receiver"
                     && !value["attempt"].is_null()
@@ -5360,7 +4028,7 @@ fn semantic(value: &Value) -> Result<()> {
                     && event["member"].is_null() != event["objects"].is_null(),
                 Failure::Integrity,
             )?,
-            Some("release-observation") => require(
+            Some("release-observation" | "reset-observation") => require(
                 value["source"]["kind"] == "receiver"
                     && !value["attempt"].is_null()
                     && !value["step"].is_null()
@@ -5445,7 +4113,7 @@ fn semantic(value: &Value) -> Result<()> {
             _ => {}
         }
     }
-    if value["kind"] == "request" && value["action"] == "prepare-hosts" {
+    if value["kind"] == "request" && value["action"] == "prepare-hosts" && !current {
         let members = value["members"].as_array().ok_or(Failure::Integrity)?;
         let resources = value["resources"].as_array().ok_or(Failure::Integrity)?;
         let selected: Vec<&Value> = if value["cluster"].is_null() {
@@ -5497,7 +4165,7 @@ fn semantic(value: &Value) -> Result<()> {
                 && members.iter().all(|m| {
                     (m["role"] == "server" || m["role"] == "agent") && m["node_uid"].is_string()
                 })
-                && resources.len() == 12
+                && (resources.is_empty() || resources.len() == 12)
                 && (all_null || all_bound)
                 && resources.iter().enumerate().all(|(index, resource)| {
                     let (namespace, name) = super::store::NETWORK_OBJECTS[index];
@@ -5512,360 +4180,7 @@ fn semantic(value: &Value) -> Result<()> {
             Failure::Ownership,
         )?;
     }
-    if value["kind"] == "request" && value["action"] == "reconcile-ingress" {
-        let members = value["members"].as_array().ok_or(Failure::Integrity)?;
-        let resources = value["resources"].as_array().ok_or(Failure::Integrity)?;
-        let objects = super::ingress::INGRESS_OBJECTS.len();
-        let (assets, charts) = resources.split_at(resources.len().saturating_sub(objects));
-        let positions: Vec<Option<usize>> = assets
-            .iter()
-            .map(|r| members.iter().position(|m| m["machine"] == r["machine"]))
-            .collect();
-        require(
-            !value["cluster"].is_null()
-                && value["consumer"].is_null()
-                && members.first().is_some_and(|m| m["role"] == "server")
-                && members.iter().all(|m| {
-                    (m["role"] == "server" || m["role"] == "agent") && m["node_uid"].is_string()
-                })
-                && !assets.is_empty()
-                && charts.len() == objects
-                && positions.iter().all(Option::is_some)
-                && positions.windows(2).all(|pair| pair[0] < pair[1])
-                && assets.iter().all(|r| {
-                    r["kind"] == "bootstrap-assets"
-                        && r["owner"] == value["owner"]
-                        && r["id"] == r["machine"]
-                        && r["uid"].is_null()
-                })
-                && (charts.iter().all(|r| r["uid"].is_null())
-                    || charts.iter().all(|r| r["uid"].is_string()))
-                && charts.iter().enumerate().all(|(index, resource)| {
-                    resource["kind"] == "service"
-                        && resource["id"] == format!("ingress-object-{:02}", index + 1)
-                        && resource["owner"] == value["owner"]
-                        && resource["machine"].is_null()
-                        && resource["path"].is_null()
-                        && resource["namespace"] == "kube-system"
-                        && resource["name"] == super::ingress::INGRESS_OBJECTS[index]
-                }),
-            Failure::Ownership,
-        )?;
-    }
-    if value["kind"] == "request" && value["action"] == "reconcile-cert-manager" {
-        let members = value["members"].as_array().ok_or(Failure::Integrity)?;
-        let resources = value["resources"].as_array().ok_or(Failure::Integrity)?;
-        let (anchor, assets) = resources.split_last().ok_or(Failure::Ownership)?;
-        require(
-            !value["cluster"].is_null()
-                && value["consumer"].is_null()
-                && members.first().is_some_and(|m| m["role"] == "server")
-                && members.iter().all(|m| {
-                    (m["role"] == "server" || m["role"] == "agent") && m["node_uid"].is_string()
-                })
-                && assets.len() == members.len()
-                && assets.iter().zip(members).all(|(r, m)| {
-                    r["kind"] == "bootstrap-assets"
-                        && r["owner"] == value["owner"]
-                        && r["id"] == m["machine"]
-                        && r["machine"] == m["machine"]
-                        && r["uid"].is_null()
-                })
-                && anchor["kind"] == "service"
-                && anchor["id"] == "cert-manager-object-01"
-                && anchor["owner"] == value["owner"]
-                && anchor["machine"].is_null()
-                && anchor["path"].is_null()
-                && anchor["namespace"].is_null()
-                && anchor["name"] == "cert-manager",
-            Failure::Ownership,
-        )?;
-    }
-    if value["kind"] == "request" && value["action"] == "reconcile-issuer" {
-        let members = value["members"].as_array().ok_or(Failure::Integrity)?;
-        let resources = value["resources"].as_array().ok_or(Failure::Integrity)?;
-        require(
-            !value["cluster"].is_null()
-                && value["consumer"].is_null()
-                && members.first().is_some_and(|m| m["role"] == "server")
-                && members.iter().all(|m| m["node_uid"].is_string())
-                && resources.len() == 1
-                && resources[0]["kind"] == "issuer"
-                && resources[0]["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("issuer-object-"))
-                && resources[0]["owner"] == value["owner"]
-                && resources[0]["machine"] == members[0]["machine"]
-                && resources[0]["path"].is_null()
-                && resources[0]["namespace"] == "cert-manager"
-                && resources[0]["name"].is_string(),
-            Failure::Ownership,
-        )?;
-    }
-    if value["kind"] == "request" && value["action"] == "reconcile-registry-auth" {
-        let members = value["members"].as_array().ok_or(Failure::Integrity)?;
-        let resources = value["resources"].as_array().ok_or(Failure::Integrity)?;
-        require(
-            !value["cluster"].is_null()
-                && value["consumer"].is_null()
-                && members.first().is_some_and(|m| m["role"] == "server")
-                && members.iter().all(|m| m["node_uid"].is_string())
-                && resources.len() == 1
-                && resources[0]["kind"] == "registry-auth"
-                && (resources[0]["id"] == "registry-auth-object-signing"
-                    || resources[0]["id"]
-                        .as_str()
-                        .and_then(super::registry_auth::principal_of)
-                        .is_some_and(|(name, _)| {
-                            value["config"]["target"]["registry"]["authentication"]["principals"]
-                                .get(name)
-                                .is_some()
-                        }))
-                && resources[0]["owner"] == value["owner"]
-                && resources[0]["machine"] == members[0]["machine"]
-                && resources[0]["path"].is_null()
-                && resources[0]["namespace"] == "broil-registry"
-                && resources[0]["name"].is_string(),
-            Failure::Ownership,
-        )?;
-    }
-    if value["kind"] == "request" && value["action"] == "reconcile-certificate" {
-        let members = value["members"].as_array().ok_or(Failure::Integrity)?;
-        let resources = value["resources"].as_array().ok_or(Failure::Integrity)?;
-        require(
-            !value["cluster"].is_null()
-                && value["consumer"].is_null()
-                && members.first().is_some_and(|m| m["role"] == "server")
-                && members.iter().all(|m| m["node_uid"].is_string())
-                && resources.len() == 1
-                && resources[0]["kind"] == "service"
-                && resources[0]["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("certificate-object-"))
-                && resources[0]["owner"] == value["owner"]
-                && resources[0]["machine"].is_null()
-                && resources[0]["path"].is_null()
-                && resources[0]["namespace"] == "cert-manager"
-                && resources[0]["name"].is_string(),
-            Failure::Ownership,
-        )?;
-    }
-    if value["kind"] == "request"
-        && value["action"] == "reconcile-registry-storage"
-        && value["schema"] != 1
-    {
-        let members = value["members"].as_array().ok_or(Failure::Integrity)?;
-        let resources = value["resources"].as_array().ok_or(Failure::Integrity)?;
-        require(
-            !value["cluster"].is_null()
-                && value["consumer"].is_null()
-                && members.first().is_some_and(|m| m["role"] == "server")
-                && members.iter().all(|m| m["node_uid"].is_string())
-                && resources.len() == members.len()
-                && resources.iter().zip(members).all(|(r, m)| {
-                    r["kind"] == "replica"
-                        && m["member"]
-                            .as_str()
-                            .is_some_and(|m| r["id"] == format!("registry-replica-{m}"))
-                        && r["owner"] == value["owner"]
-                        && r["machine"] == m["machine"]
-                        && r["path"].is_string()
-                        && r["namespace"].is_null()
-                        && r["name"].is_null()
-                        && r["uid"].is_null()
-                }),
-            Failure::Ownership,
-        )?;
-    }
-    if value["kind"] == "request"
-        && value["action"] == "reconcile-registry-storage"
-        && value["schema"] == 1
-    {
-        let members = value["members"].as_array().ok_or(Failure::Integrity)?;
-        let resources = value["resources"].as_array().ok_or(Failure::Integrity)?;
-        let prefixed = |resource: &Value, prefix: &str| {
-            resource["kind"] == "storage"
-                && resource["owner"] == value["owner"]
-                && resource["namespace"].is_null()
-                && resource["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with(prefix))
-        };
-        require(
-            !value["cluster"].is_null()
-                && value["consumer"].is_null()
-                && members.first().is_some_and(|m| m["role"] == "server")
-                && members.iter().all(|m| m["node_uid"].is_string())
-                && resources.len() == 2
-                && prefixed(&resources[0], "registry-storage-")
-                && members
-                    .iter()
-                    .any(|m| m["machine"] == resources[0]["machine"])
-                && resources[0]["path"].is_string()
-                && resources[0]["name"].is_null()
-                && resources[0]["uid"].is_null()
-                && prefixed(&resources[1], "registry-volume-")
-                && resources[1]["machine"].is_null()
-                && resources[1]["path"].is_null()
-                && resources[1]["name"].is_string(),
-            Failure::Ownership,
-        )?;
-    }
-    if value["kind"] == "request"
-        && value["action"] == "reconcile-registry-service"
-        && value["schema"] != 1
-    {
-        let members = value["members"].as_array().ok_or(Failure::Integrity)?;
-        let resources = value["resources"].as_array().ok_or(Failure::Integrity)?;
-        let objects = leading_assets(value)
-            .and_then(|first| resources.get(first..))
-            .unwrap_or_default();
-        require(
-            !value["cluster"].is_null()
-                && value["consumer"].is_null()
-                && members.first().is_some_and(|m| m["role"] == "server")
-                && members.iter().all(|m| m["node_uid"].is_string())
-                && objects.len() == 5
-                && objects.iter().enumerate().all(|(n, r)| {
-                    r["kind"] == "service"
-                        && r["owner"] == value["owner"]
-                        && r["id"] == format!("registry-service-object-{:02}", n + 1)
-                        && r["machine"].is_null()
-                        && r["path"].is_null()
-                        && r["name"] == "broil-registry"
-                }),
-            Failure::Ownership,
-        )?;
-    }
-    if value["kind"] == "request"
-        && value["action"] == "reconcile-registry-service"
-        && value["schema"] == 1
-    {
-        let members = value["members"].as_array().ok_or(Failure::Integrity)?;
-        let resources = value["resources"].as_array().ok_or(Failure::Integrity)?;
-        require(
-            !value["cluster"].is_null()
-                && value["consumer"].is_null()
-                && members.first().is_some_and(|m| m["role"] == "server")
-                && members.iter().all(|m| m["node_uid"].is_string())
-                && resources.len() == 7
-                && resources[0]["kind"] == "bootstrap-assets"
-                && members
-                    .iter()
-                    .any(|m| m["machine"] == resources[0]["machine"])
-                && resources[1..].iter().enumerate().all(|(n, r)| {
-                    r["kind"] == if n == 3 { "storage" } else { "service" }
-                        && r["owner"] == value["owner"]
-                        && r["id"] == format!("registry-service-object-{:02}", n + 1)
-                        && r["machine"].is_null()
-                        && r["path"].is_null()
-                        && r["name"].is_string()
-                }),
-            Failure::Ownership,
-        )?;
-    }
-    if value["kind"] == "request" && value["action"] == "restart-member" {
-        let members = value["members"].as_array().ok_or(Failure::Integrity)?;
-        require(
-            !value["cluster"].is_null()
-                && value["consumer"].is_null()
-                && value["resources"].as_array().is_some_and(Vec::is_empty)
-                && members.first().is_some_and(|m| m["role"] == "server")
-                && members.iter().all(|m| {
-                    (m["role"] == "server" || m["role"] == "agent") && m["node_uid"].is_string()
-                }),
-            Failure::Ownership,
-        )?;
-    }
-    if value["kind"] == "request" && value["action"] == "prepare-node-registry" {
-        let binding = &value["consumer"]["projection"]["binding"];
-        let resources = value["resources"].as_array().ok_or(Failure::Integrity)?;
-        require(
-            !value["cluster"].is_null()
-                && value["consumer"]["action"] == "supply-node-registry"
-                && resources
-                    .first()
-                    .map(|r| supply_published(value, &r["machine"]))
-                    .transpose()?
-                    .unwrap_or(false)
-                && resources.len() == 1
-                && node_registry(value, &resources[0])
-                && resources[0]["machine"] == binding["destination"]["machine"]
-                && ["kind", "id", "generation", "uid"]
-                    .iter()
-                    .all(|key| resources[0][*key] == binding["resource"][*key]),
-            Failure::Ownership,
-        )?;
-    }
-    if value["kind"] == "request" && value["action"] == "configure-node-registries" {
-        let resources = value["resources"].as_array().ok_or(Failure::Integrity)?;
-        require(
-            !value["cluster"].is_null()
-                && value["consumer"].is_null()
-                && published(value)?
-                && (1..=8).contains(&resources.len())
-                && resources
-                    .iter()
-                    .all(|r| node_registry(value, r) && r["machine"] == resources[0]["machine"]),
-            Failure::Ownership,
-        )?;
-    }
-    if value["kind"] == "request" && value["action"] == "reconcile-registry-token" {
-        let members = value["members"].as_array().ok_or(Failure::Integrity)?;
-        let resources = value["resources"].as_array().ok_or(Failure::Integrity)?;
-        let first = leading_assets(value).ok_or(Failure::Ownership)?;
-        let objects = resources.get(first..first + 5).unwrap_or_default();
-        let rest = resources.get(first + 5..).unwrap_or_default();
-        require(
-            !value["cluster"].is_null()
-                && value["consumer"].is_null()
-                && members.first().is_some_and(|m| m["role"] == "server")
-                && members.iter().all(|m| m["node_uid"].is_string())
-                && objects.len() == 5
-                && objects.iter().enumerate().all(|(n, r)| {
-                    r["kind"] == "service"
-                        && r["owner"] == value["owner"]
-                        && r["id"] == format!("registry-token-object-{:02}", n + 1)
-                        && r["machine"].is_null()
-                        && r["path"].is_null()
-                        && r["namespace"] == "broil-registry"
-                        && r["name"] == "broil-registry-token"
-                })
-                && (rest.is_empty()
-                    || first == 0
-                        && rest.len() == 1
-                        && rest[0]["id"] == "registry-service-object-03"
-                        && rest[0]["uid"].is_string()),
-            Failure::Ownership,
-        )?;
-    }
-    if value["kind"] == "request" && value["action"] == "reconcile-registry-endpoint" {
-        let members = value["members"].as_array().ok_or(Failure::Integrity)?;
-        let resources = value["resources"].as_array().ok_or(Failure::Integrity)?;
-        require(
-            !value["cluster"].is_null()
-                && value["consumer"].is_null()
-                && members.first().is_some_and(|m| m["role"] == "server")
-                && members.iter().all(|m| m["node_uid"].is_string())
-                && resources.len() == 4
-                && resources.iter().all(|r| {
-                    r["owner"] == value["owner"]
-                        && r["machine"].is_null()
-                        && r["path"].is_null()
-                        && r["name"].is_string()
-                })
-                && resources[0]["kind"] == "endpoint"
-                && resources[0]["id"] == "registry-endpoint-origin"
-                && resources[0]["namespace"].is_null()
-                && resources[0]["uid"].is_null()
-                && resources[1..].iter().enumerate().all(|(n, r)| {
-                    r["kind"] == "service"
-                        && r["id"] == format!("registry-endpoint-object-{:02}", n + 1)
-                }),
-            Failure::Ownership,
-        )?;
-    }
-    if value["kind"] == "request" && value["action"] == "create-server" {
+    if value["kind"] == "request" && value["action"] == "create-server" && !current {
         let members = value["members"].as_array().ok_or(Failure::Integrity)?;
         let resources = value["resources"].as_array().ok_or(Failure::Integrity)?;
         let first = members.first().ok_or(Failure::Integrity)?;

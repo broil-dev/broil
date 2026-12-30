@@ -77,57 +77,15 @@ pub(super) fn resolve(tokens: &[OsString], topic: bool) -> BuiltinMatch<'_> {
 }
 
 fn valid(kind: &str, value: &str) -> bool {
-    let bounded = |minimum: u64, maximum: u64| {
-        !value.is_empty()
-            && !value.starts_with('0')
-            && value.bytes().all(|b| b.is_ascii_digit())
-            && value
-                .parse::<u64>()
-                .is_ok_and(|n| (minimum..=maximum).contains(&n))
-    };
-    let decimal = |maximum: u64| bounded(1, maximum);
     match kind {
         "--format" => matches!(value, "table" | "json"),
-        "--scope" => matches!(value, "runtime" | "registry" | "all"),
-        "--consumer" => matches!(
-            value,
-            "server-token"
-                | "agent-token"
-                | "admin"
-                | "node-pull"
-                | "registry-auth"
-                | "infrastructure-tls"
-        ),
-        "--component" => matches!(
-            value,
-            "api"
-                | "datastore"
-                | "network"
-                | "dns"
-                | "storage"
-                | "ingress"
-                | "certificates"
-                | "registry"
-        ),
-        "--purpose" => matches!(value, "publication" | "active" | "rollback" | "seed"),
-        "--step" => decimal(u32::MAX.into()),
-        "--limit" => decimal(1000),
-        "--keep-days" => bounded(1, 3650),
-        "--keep-last" => bounded(100, 16_384),
-        "<release>" | "--release" => value.strip_prefix("release-").is_some_and(|v| {
-            v.len() == 32
-                && v.bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        }),
-        "--artifacts" => {
-            let mut images = std::collections::BTreeSet::new();
-            value.split(',').all(|pair| {
-                pair.split_once('=').is_some_and(|(image, artifact)| {
-                    valid_name(image)
-                        && broil_command::images::commands::valid_artifact_id(artifact)
-                        && images.insert(image)
-                })
-            })
+        "--step" => {
+            !value.is_empty()
+                && !value.starts_with('0')
+                && value.bytes().all(|b| b.is_ascii_digit())
+                && value
+                    .parse::<u64>()
+                    .is_ok_and(|n| (1..=u64::from(u32::MAX)).contains(&n))
         }
         "--approve" => value.strip_prefix("sha256:").is_some_and(|v| {
             v.len() == 64
@@ -135,10 +93,6 @@ fn valid(kind: &str, value: &str) -> bool {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         }),
         "<operation-id>" => state::operation_id(value),
-        "--backup" => value
-            .strip_prefix("infra-backup-")
-            .is_some_and(state::nonce),
-        "--artifact" => broil_command::images::commands::valid_artifact_id(value),
         "<member>" | "--member" => broil_config::k3s::valid_member_name(value),
         "--output" => {
             !value.is_empty()
@@ -146,41 +100,15 @@ fn valid(kind: &str, value: &str) -> bool {
                 && !value.contains('\0')
                 && value.split('/').all(|part| part.len() <= 255)
         }
-        "--version" => {
-            value.len() <= 128
-                && (broil_config::k3s::valid_k3s_version(value)
-                    || broil_config::k3s::valid_registry_version(value))
-        }
-        "--repository" => {
-            broil_core::images::reference::ImageReference::parse(value).is_some_and(|r| {
-                r.explicit_authority
-                    && r.tag.is_none()
-                    && r.digest.is_none()
-                    && r.repository == value
-            })
-        }
         "--action" => plan_options(value).is_some(),
         _ => valid_name(value),
     }
 }
 
-fn plan_options(action: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+fn plan_options(action: &str) -> Option<&'static [&'static str]> {
     Some(match action {
-        "create" | "reconcile" | "node-join-agents" | "backup-create" | "remove"
-        | "registry-reconcile" | "registry-backup" | "registry-remove" => (&[], &[]),
-        "node-join" | "node-drain" | "node-uncordon" | "node-remove" | "node-replace" => {
-            (&["--member"], &[])
-        }
-        "release-retain" => (&["--application"], &[]),
-        "release-apply" => (&["--release"], &[]),
-        "operation-prune" => (&[], &["--keep-days", "--keep-last"]),
-        "credentials-reconcile" => (&["--consumer"], &[]),
-        "backup-restore" | "registry-restore" => (&["--backup"], &[]),
-        "upgrade" | "registry-upgrade" => (&["--version"], &[]),
-        "purge" => (&["--scope"], &[]),
-        "retention-hold" | "retention-release" => {
-            (&["--owner", "--purpose", "--artifact", "--repository"], &[])
-        }
+        "create" | "recreate" | "reset" | "node-join-agents" => &[],
+        "node-join" => &["--member"],
         _ => return None,
     })
 }
@@ -214,7 +142,7 @@ fn parse(verb: command::Verb, tokens: &[OsString]) -> Result<command::Invocation
             if options.contains_key(flag) {
                 return Err(usage(format!("repeated k3s option {flag}")));
             }
-            let value = if matches!(flag, "--observe" | "--non-interactive") {
+            let value = if matches!(flag, "--observe" | "--non-interactive" | "--recreate") {
                 String::new()
             } else {
                 let value = tokens
@@ -249,14 +177,28 @@ fn parse(verb: command::Verb, tokens: &[OsString]) -> Result<command::Invocation
     if let Some(kind) = positional.get(operands.len()) {
         return Err(usage(format!("missing k3s {} operand {kind}", verb.name())));
     }
-    for flag in grammar.iter().filter(|v| v.starts_with("--")) {
+    let create = verb.name() == "create";
+    for flag in grammar.iter().filter(|v| v.starts_with("--") && !create) {
         if !options.contains_key(*flag) {
             return Err(usage(format!("missing required k3s option {flag}")));
         }
     }
+    if create {
+        match (
+            options.contains_key("--recreate"),
+            options.contains_key("--approve"),
+        ) {
+            (true, false) => return Err(usage("missing required k3s option --approve".into())),
+            (false, true) => {
+                return Err(usage(
+                    "unexpected option --approve for k3s create without --recreate".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
     if verb.name() == "plan" {
-        let (required, optional) =
-            plan_options(&options["--action"]).expect("validated plan action");
+        let required = plan_options(&options["--action"]).expect("validated plan action");
         for flag in required {
             if !options.contains_key(*flag) {
                 return Err(usage(format!("missing required k3s plan option {flag}")));
@@ -267,38 +209,12 @@ fn parse(verb: command::Verb, tokens: &[OsString]) -> Result<command::Invocation
                 flag.as_str(),
                 "--action" | "--observe" | "--format" | "--non-interactive"
             ) && !required.contains(&flag.as_str())
-                && !optional.contains(&flag.as_str())
             {
                 return Err(usage(format!(
                     "unexpected option {flag} for this k3s plan action"
                 )));
             }
         }
-    }
-    if let Some(version) = options.get("--version") {
-        let registry = verb.name() == "registry upgrade"
-            || options
-                .get("--action")
-                .is_some_and(|a| a == "registry-upgrade");
-        let valid = if registry {
-            broil_config::k3s::valid_registry_version(version)
-        } else {
-            broil_config::k3s::valid_k3s_version(version)
-        };
-        if !valid {
-            return Err(usage(
-                "version does not match the selected K3s action".into(),
-            ));
-        }
-    }
-    if options.get("--purpose").is_some_and(|p| p != "publication")
-        && !options
-            .get("--owner")
-            .is_some_and(|o| o.starts_with("synthetic-"))
-    {
-        return Err(usage(
-            "this retention purpose requires a synthetic- owner".into(),
-        ));
     }
     Ok(command::Invocation {
         verb,
@@ -351,7 +267,7 @@ pub(super) fn dispatch(
                 error.boundary.map(|b| format!(": {b}")).unwrap_or_default(),
                 error
                     .detail
-                    .map(|d| format!(" ({})", d.escape_debug()))
+                    .map(|d| format!(" ({})", d.escape_debug().to_string().replace("\\'", "'")))
                     .unwrap_or_default()
             );
             1

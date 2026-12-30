@@ -10,7 +10,6 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-pub mod alias;
 mod image;
 mod k3s;
 pub mod secrets;
@@ -18,7 +17,8 @@ pub mod secrets;
 use broil_core::secret::environment::CredentialInputs;
 use std::cell::RefCell;
 
-use broil_command::{execenv, executable, get, help, remote, version};
+use broil_command::images::containerd;
+use broil_command::{execenv, get, help, remote, version};
 use broil_config::{LoadMode, LoadedProject};
 use broil_core::error::{GetError, UsageError};
 
@@ -140,36 +140,15 @@ fn run_protected(
         credentials: RefCell::new(credentials),
     };
 
-    let builtin_partial = match builtin {
-        BuiltinMatch::Complete(leaf) => {
-            return dispatch_builtin(leaf, &context, stdout, stderr);
-        }
-        BuiltinMatch::Partial(error) => Some(error),
-        BuiltinMatch::NoMatch => None,
-    };
-
-    let map = alias::active_map(&project.config, ambient_broil_env(env_snapshot));
-    let alias_partial = match alias::resolve(&map, &args[index..]) {
-        alias::Resolution::NoMatch => None,
-        alias::Resolution::Complete(expanded) => {
-            return dispatch_expanded(&expanded, &context, stdout, stderr);
-        }
-        alias::Resolution::Partial(error) => Some(error),
-    };
-
-    if let Some(code) = try_executable(tokens, &context, stderr) {
-        return code;
-    }
-
-    if let Some(error) = builtin_partial.as_ref().or(alias_partial.as_ref()) {
-        usage(stderr, error)
-    } else {
-        usage(
+    match builtin {
+        BuiltinMatch::Complete(leaf) => dispatch_builtin(leaf, &context, stdout, stderr),
+        BuiltinMatch::Partial(error) => usage(stderr, &error),
+        BuiltinMatch::NoMatch => usage(
             stderr,
             &UsageError::UnknownCommand {
                 token: command.to_string_lossy().into_owned(),
             },
-        )
+        ),
     }
 }
 
@@ -226,11 +205,12 @@ enum BuiltinLeaf<'a> {
     K3s(k3s::Leaf<'a>),
     Help(HelpLeaf<'a>),
     Version(&'a [OsString]),
+    Nerdctl(&'a [OsString]),
 }
 
 impl BuiltinLeaf<'_> {
     fn is_config_independent(&self) -> bool {
-        matches!(self, Self::Help(_) | Self::Version(_))
+        matches!(self, Self::Help(_) | Self::Version(_) | Self::Nerdctl(_))
     }
 }
 
@@ -255,7 +235,6 @@ struct RemoteLeaf<'a> {
 enum RemoteVerb {
     List,
     Trust,
-    Check,
     Stats,
     Ssh,
     Exec,
@@ -270,7 +249,6 @@ impl RemoteVerb {
         match value.to_str()? {
             "list" => Some(Self::List),
             "trust" => Some(Self::Trust),
-            "check" => Some(Self::Check),
             "stats" => Some(Self::Stats),
             "ssh" => Some(Self::Ssh),
             "exec" => Some(Self::Exec),
@@ -286,7 +264,6 @@ impl RemoteVerb {
         match self {
             Self::List => "list",
             Self::Trust => "trust",
-            Self::Check => "check",
             Self::Stats => "stats",
             Self::Ssh => "ssh",
             Self::Exec => "exec",
@@ -365,6 +342,9 @@ fn resolve_builtin(tokens: &[OsString]) -> BuiltinMatch<'_> {
             .and_then(help::Topic::named)
             .ok_or_else(|| topic.to_string_lossy().into_owned());
         return BuiltinMatch::Complete(BuiltinLeaf::Help(HelpLeaf { topic, operands }));
+    }
+    if command == "nerdctl" {
+        return BuiltinMatch::Complete(BuiltinLeaf::Nerdctl(rest));
     }
     if command == "version" {
         if rest.first().is_some_and(|token| token == "--help") {
@@ -545,7 +525,7 @@ fn dispatch_builtin(
         BuiltinLeaf::Env(rest) => run_env(rest, context, stderr),
         BuiltinLeaf::Get(leaf) => run_get(leaf, context.project, stdout, stderr),
         BuiltinLeaf::Remote(leaf) => run_remote(leaf, context, stdout, stderr),
-        leaf @ (BuiltinLeaf::Help(_) | BuiltinLeaf::Version(_)) => {
+        leaf @ (BuiltinLeaf::Help(_) | BuiltinLeaf::Version(_) | BuiltinLeaf::Nerdctl(_)) => {
             dispatch_config_independent(&leaf, stdout, stderr)
         }
     }
@@ -590,6 +570,10 @@ fn dispatch_config_independent(
             }
             write_builtin_payload(stdout, stderr, &version::render())
         }
+        BuiltinLeaf::Nerdctl(args) => match containerd::command::nerdctl(args) {
+            Ok(status) => status,
+            Err(error) => report(stderr, &error, 1),
+        },
         BuiltinLeaf::Run(_)
         | BuiltinLeaf::Image(_)
         | BuiltinLeaf::K3s(_)
@@ -612,99 +596,11 @@ fn write_builtin_payload(stdout: &mut dyn Write, stderr: &mut dyn Write, payload
     }
 }
 
-fn dispatch_expanded(
-    expanded: &[OsString],
-    context: &Context<'_>,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> i32 {
-    let Some(target) = expanded.first() else {
-        unreachable!("expanded alias commands are never empty");
-    };
-    dispatch_without_alias(
-        expanded,
-        UsageError::ExpandedAliasTargetUnknown {
-            target: target.to_string_lossy().into_owned(),
-        },
-        context,
-        stdout,
-        stderr,
-    )
-}
-
-fn dispatch_without_alias(
-    tokens: &[OsString],
-    fallback: UsageError,
-    context: &Context<'_>,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> i32 {
-    let builtin_partial = match resolve_builtin(tokens) {
-        BuiltinMatch::Complete(leaf) => {
-            return dispatch_builtin(leaf, context, stdout, stderr);
-        }
-        BuiltinMatch::Partial(error) => Some(error),
-        BuiltinMatch::NoMatch => None,
-    };
-
-    if let Some(code) = try_executable(tokens, context, stderr) {
-        return code;
-    }
-
-    if let Some(error) = builtin_partial.as_ref() {
-        usage(stderr, error)
-    } else {
-        usage(stderr, &fallback)
-    }
-}
-
 fn ambient_broil_env(env_snapshot: &[(OsString, OsString)]) -> Option<&OsStr> {
     env_snapshot
         .iter()
         .find(|(name, _)| name.as_os_str() == "BROIL_ENV")
         .map(|(_, value)| value.as_os_str())
-}
-
-fn try_executable(
-    tokens: &[OsString],
-    context: &Context<'_>,
-    stderr: &mut dyn Write,
-) -> Option<i32> {
-    match executable::resolve(&context.project.broil_root, tokens) {
-        Ok(executable::Resolution::Selected { path, consumed }) => {
-            Some(run_executable(&path, &tokens[consumed..], context, stderr))
-        }
-        Ok(executable::Resolution::NoMatch) => None,
-        Ok(executable::Resolution::Usage(error)) => Some(usage(stderr, &error)),
-        Err(error) => Some(report(stderr, &error, error.class().exit_code())),
-    }
-}
-
-fn run_executable(
-    path: &Path,
-    args: &[OsString],
-    context: &Context<'_>,
-    stderr: &mut dyn Write,
-) -> i32 {
-    let active = execenv::select_execution_env(
-        context.explicit_file,
-        ambient_broil_env(context.env_snapshot),
-    );
-    match executable::execute_with_inputs(
-        path,
-        &context.project.broil_root,
-        &context.project.config,
-        active,
-        args,
-        context.env_snapshot,
-        broil_command::injection::Inputs {
-            cwd: context.cwd,
-            credentials: context.credentials.take(),
-        },
-    ) {
-        Ok(code) => code,
-        Err(error) => report(stderr, &error, error.class().exit_code()),
-    }
 }
 
 fn run_run(rest: &[OsString], context: &Context<'_>, stderr: &mut dyn Write) -> i32 {
@@ -840,28 +736,6 @@ fn run_remote(
             },
             Err(remote::TrustCommandError::Usage(error)) => usage(stderr, &error),
             Err(error @ remote::TrustCommandError::Runtime { .. }) => report(stderr, &error, 1),
-        };
-    }
-
-    if matches!(leaf.verb, RemoteVerb::Check) {
-        let request = match parse_remote_check(leaf.operands) {
-            Ok(request) => request,
-            Err(error) => return usage(stderr, &error),
-        };
-        return match remote::check_protected(
-            context.project,
-            ambient_broil_env(context.env_snapshot),
-            context.cwd,
-            context.env_snapshot,
-            context.credentials.take(),
-            &request,
-        ) {
-            Ok(output) => match write_payload(stdout, &output.payload) {
-                Ok(()) => output.status,
-                Err(error) => report(stderr, &format!("cannot write to stdout: {error}"), 1),
-            },
-            Err(remote::CheckCommandError::Usage(error)) => usage(stderr, &error),
-            Err(error @ remote::CheckCommandError::Runtime { .. }) => report(stderr, &error, 1),
         };
     }
 
@@ -1244,141 +1118,6 @@ fn parse_remote_trust(tokens: &[OsString]) -> Result<remote::TrustRequest, Usage
         known_hosts,
         fingerprint,
         replace,
-        report: report_path,
-    })
-}
-
-fn parse_remote_check(tokens: &[OsString]) -> Result<remote::CheckRequest, UsageError> {
-    let mut selectors = remote::Selectors::default();
-    let mut sudo = false;
-    let mut output = remote::OutputMode::Table;
-    let mut format_seen = false;
-    let mut jobs = None;
-    let mut fail_fast = false;
-    let mut known_hosts = None;
-    let mut report_path = None;
-    let mut index = 0;
-    while let Some(token) = tokens.get(index) {
-        if token == "-m" || token == "--machine" {
-            let option = token.to_string_lossy().into_owned();
-            let value =
-                tokens
-                    .get(index + 1)
-                    .ok_or_else(|| UsageError::RemoteMissingOptionValue {
-                        option: option.clone(),
-                    })?;
-            selectors
-                .machines
-                .push(value.to_string_lossy().into_owned());
-            index += 2;
-        } else if token == "-t" || token == "--tag" {
-            let option = token.to_string_lossy().into_owned();
-            let value =
-                tokens
-                    .get(index + 1)
-                    .ok_or_else(|| UsageError::RemoteMissingOptionValue {
-                        option: option.clone(),
-                    })?;
-            selectors.tags.push(value.to_string_lossy().into_owned());
-            index += 2;
-        } else if token == "--all" {
-            selectors.all = true;
-            index += 1;
-        } else if token == "--sudo" {
-            if sudo {
-                return Err(UsageError::RemoteRepeatedOption {
-                    option: "--sudo".to_string(),
-                });
-            }
-            sudo = true;
-            index += 1;
-        } else if token == "--fail-fast" {
-            if fail_fast {
-                return Err(UsageError::RemoteRepeatedOption {
-                    option: "--fail-fast".to_string(),
-                });
-            }
-            fail_fast = true;
-            index += 1;
-        } else if token == "--format" {
-            let value =
-                tokens
-                    .get(index + 1)
-                    .ok_or_else(|| UsageError::RemoteMissingOptionValue {
-                        option: "--format".to_string(),
-                    })?;
-            if format_seen {
-                return Err(UsageError::RemoteRepeatedOption {
-                    option: "--format".to_string(),
-                });
-            }
-            output = if value == "table" {
-                remote::OutputMode::Table
-            } else if value == "json" {
-                remote::OutputMode::Json
-            } else {
-                return Err(UsageError::RemoteInvalidOptionValue {
-                    option: "--format".to_string(),
-                    value: value.to_string_lossy().into_owned(),
-                });
-            };
-            format_seen = true;
-            index += 2;
-        } else if token == "--jobs" {
-            let value =
-                tokens
-                    .get(index + 1)
-                    .ok_or_else(|| UsageError::RemoteMissingOptionValue {
-                        option: "--jobs".to_string(),
-                    })?;
-            if jobs.is_some() {
-                return Err(UsageError::RemoteRepeatedOption {
-                    option: "--jobs".to_string(),
-                });
-            }
-            jobs = Some(parse_jobs_value(value)?);
-            index += 2;
-        } else if token == "--known-hosts" {
-            set_single_pathless(
-                &mut known_hosts,
-                tokens.get(index + 1),
-                "--known-hosts",
-                |value| PathBuf::from(value.to_os_string()),
-            )?;
-            index += 2;
-        } else if token == "--report" {
-            set_single_pathless(
-                &mut report_path,
-                tokens.get(index + 1),
-                "--report",
-                |value| PathBuf::from(value.to_os_string()),
-            )?;
-            index += 2;
-        } else if token.as_encoded_bytes().starts_with(b"-") {
-            return Err(UsageError::RemoteUnknownOption {
-                verb: "check".to_string(),
-                token: token.to_string_lossy().into_owned(),
-            });
-        } else {
-            return Err(UsageError::RemoteUnexpectedOperand {
-                verb: "check".to_string(),
-                token: token.to_string_lossy().into_owned(),
-            });
-        }
-    }
-    if selectors.all && (!selectors.machines.is_empty() || !selectors.tags.is_empty()) {
-        return Err(UsageError::RemoteSelectorConflict);
-    }
-    if !selectors.all && selectors.machines.is_empty() && selectors.tags.is_empty() {
-        return Err(UsageError::RemoteMissingSelector);
-    }
-    Ok(remote::CheckRequest {
-        selectors,
-        sudo,
-        output,
-        jobs,
-        fail_fast,
-        known_hosts,
         report: report_path,
     })
 }

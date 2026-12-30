@@ -231,7 +231,6 @@ impl Target {
 }
 
 pub(super) fn checkpoint(stage: &'static str) -> Result<()> {
-
     let _ = stage;
     Ok(())
 }

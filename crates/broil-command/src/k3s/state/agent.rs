@@ -1,13 +1,10 @@
 // Copyright 2026 Broil contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::provenance::{recipe_hash, recipe_identity};
-use super::session::{Mode, Session, fresh};
+use super::provenance::recipe_identity;
+use super::session::fresh;
 use super::store::WaveRecord;
-use super::{
-    Failure, Result, Snapshot, Store, bootstrap, canonical, hash, nonce, require, rpc, schema,
-    server,
-};
+use super::{Failure, Result, Snapshot, Store, canonical, hash, require, schema, server};
 use crate::k3s::protocol;
 use serde_json::{Value, json};
 use std::{
@@ -58,7 +55,7 @@ pub(super) async fn join_agents(
         Failure::Ownership,
     )?;
     let _ = source;
-    let source = &super::join_source(owner, "")?;
+    super::join_source(owner, "")?;
     let (agents, start) = wave_start(owner, &records)?;
     let destinations: Vec<String> = agents
         .iter()
@@ -85,20 +82,13 @@ pub(super) async fn join_agents(
             deadline: policy.deadline,
             cancellation: policy.cancellation.clone(),
         };
-        let wave = json!({"batch_id":batch,"size":usize::from(width).min(destinations.len() -
-            destinations.iter().position(|item| item == machine).ok_or(Failure::Integrity)?),
-            "single":false});
-        let snapshot = Session::begin_join(
+        let snapshot = agent_join(
             project,
             next_policy,
             target,
             machine,
-            source,
-            true,
-            Some(wave),
+            Some((&batch, usize::from(width))),
         )
-        .await?
-        .join_agent()
         .await?;
         last = Some(snapshot);
     }
@@ -147,11 +137,10 @@ pub(super) fn wave_start<'o>(
 }
 
 pub(in crate::k3s) fn wave_plan(
-    previous: &[Snapshot],
+    owner: &Value,
     records: &[WaveRecord],
     width: usize,
 ) -> Result<Value> {
-    let owner = &previous.first().ok_or(Failure::Ownership)?.owner;
     let source = super::join_source(owner, "")?;
     let (agents, start) = wave_start(owner, records)?;
     let waves: Vec<Vec<Value>> = agents[start..]
@@ -163,11 +152,6 @@ pub(in crate::k3s) fn wave_plan(
         })
         .collect();
     Ok(json!({"waves": waves}))
-}
-
-fn succeeded(scope: &Value, snapshot: &Snapshot) -> bool {
-    super::report::report(scope, "show", std::slice::from_ref(snapshot))
-        .is_ok_and(|report| report["outcome"] == "succeeded" && report["cleanup_unknown"] == false)
 }
 
 pub(super) fn join_selection(members: &[Value], destination: &str) -> Result<bool> {
@@ -196,952 +180,638 @@ pub(super) fn join_selection(members: &[Value], destination: &str) -> Result<boo
     Ok(selected < pending)
 }
 
-pub(super) fn replacement_selection(members: &[Value], destination: &str) -> Result<bool> {
-    let selected = members
-        .iter()
-        .find(|m| m["machine"] == destination && m["role"] == "agent")
-        .ok_or(Failure::Configuration)?;
-    require(
-        members
-            .iter()
-            .filter(|m| m["role"] == "server")
-            .all(|m| m["node_uid"].is_string()),
-        Failure::Configuration,
-    )?;
-    Ok(selected["node_uid"].is_string())
-}
-
 pub(super) fn unit_text(owner: &str) -> Result<String> {
-    let server = server::unit_text(owner);
-    let agent = server
-        .replace("Broil K3s server (", "Broil K3s agent (")
-        .replace("broil-k3s server --config", "broil-k3s agent --config");
-    require(
-        server != agent && !agent.contains("broil-k3s server --config"),
-        Failure::Integrity,
-    )?;
-    Ok(agent)
-}
-
-type WaveSelection = (Value, Value, Option<Value>, Vec<String>, bool);
-
-pub(super) fn prior_recipe<'a>(
-    context: &rpc::Context<'_>,
-    previous: &'a [Snapshot],
-    member: &Value,
-) -> Result<&'a Value> {
-    let matching = previous
-        .iter()
-        .filter(|s| {
-            succeeded(&context.scope, s)
-                && matches!(
-                    s.request["action"].as_str(),
-                    Some("join-server" | "join-agent")
-                )
-        })
-        .flat_map(|s| s.observations.iter().map(move |o| (s, o)))
-        .filter(|(_, o)| {
-            matches!(
-                o["event"]["type"].as_str(),
-                Some("server-join-recipe" | "agent-join-recipe")
-            ) && o["event"]["recipe"]["member"]["machine"] == member["machine"]
-                && o["event"]["recipe"]["member"]["node_uid"].is_null()
-        });
-    Ok(&super::current_installation(matching)?["event"]["recipe"])
-}
-
-fn joining_operation(
-    context: &rpc::Context<'_>,
-    previous: &[Snapshot],
-    boundary: &Value,
-    index: usize,
-) -> Result<String> {
-    let selected = &boundary["selected"][index];
-    let boundary_hash = hash("broil-k3s-agent-wave-boundary-v1", boundary)?;
-    let matching: Vec<_> = previous
-        .iter()
-        .filter(|snapshot| {
-            snapshot.request["action"] == "join-agent"
-                && !snapshot.request["consumer"].is_null()
-                && succeeded(&context.scope, snapshot)
-                && snapshot.observations.iter().any(|observation| {
-                    let recipe = &observation["event"]["recipe"];
-                    observation["event"]["type"] == "agent-join-recipe"
-                        && recipe["wave"]["id"] == boundary["id"]
-                        && recipe["wave"]["index"].as_u64() == Some(index as u64)
-                        && recipe["wave"]["boundary_sha256"] == boundary_hash
-                        && recipe["member"]["member"] == *selected
-                        && recipe["member"]["node_uid"].is_null()
-                })
-        })
-        .collect();
-    require(matching.len() == 1, Failure::Ownership)?;
-    Ok(matching[0].request["operation"]
-        .as_str()
-        .ok_or(Failure::Integrity)?
-        .to_owned())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn select_wave(
-    context: &rpc::Context<'_>,
-    previous: &[Snapshot],
-    members: &[Value],
-    source_recipe: &Value,
-    records: &[WaveRecord],
-    destination: &str,
-    repeat: bool,
-    input: &Value,
-) -> Result<WaveSelection> {
-    let batch = input["batch_id"].as_str().ok_or(Failure::Configuration)?;
-    let width = usize::try_from(input["size"].as_u64().ok_or(Failure::Configuration)?)
-        .map_err(|_| Failure::Configuration)?;
-    require(
-        nonce(batch) && (1..=usize::from(context.selected.agent_wave_size)).contains(&width),
-        Failure::Configuration,
-    )?;
-    let member = members
-        .iter()
-        .find(|member| member["machine"] == destination)
-        .ok_or(Failure::Configuration)?;
-    let name = &member["member"];
-    let replacing = name
-        .as_str()
-        .is_some_and(|n| super::member::replacing(previous, n).is_some());
-    let participants = super::participants(&json!(members))?;
-    let matching: Vec<_> = records
-        .iter()
-        .filter(|record| {
-            record.boundary["selected"]
-                .as_array()
-                .is_some_and(|selected| selected.contains(name))
-                && (!replacing
-                    || super::participants(&record.boundary["members"])
-                        .ok()
-                        .as_ref()
-                        == Some(&participants))
-        })
-        .collect();
-    require(matching.len() <= 1, Failure::Ownership)?;
-    let (boundary, fresh_boundary, gate_complete) = if let Some(record) = matching.first() {
-        require(
-            super::participants(&record.boundary["members"])?
-                == super::participants(&json!(members))?
-                && record.boundary["agent_wave_size"] == json!(context.selected.agent_wave_size),
-            Failure::Ownership,
-        )?;
-        (record.boundary.clone(), None, record.gate.is_some())
-    } else {
-        require(
-            !repeat && records.last().is_none_or(|record| record.gate.is_some()),
-            Failure::Busy,
-        )?;
-        let active: Vec<_> = members
-            .iter()
-            .filter(|member| member["role"] != "backup")
-            .collect();
-        let pending = active
-            .iter()
-            .position(|member| member["node_uid"].is_null())
-            .ok_or(Failure::Configuration)?;
-        require(
-            active[pending]["machine"] == destination && active[pending]["role"] == "agent",
-            Failure::Configuration,
-        )?;
-        let mut installed = Vec::new();
-        for member in &active[..pending] {
-            let recipe = super::installation_recipe(context, previous, member, source_recipe)?;
-            installed
-                .push(json!({"member":member,"recipe_identity_sha256":recipe_identity(recipe)?}));
-        }
-        let wave_members: Vec<_> = active[pending..]
-            .iter()
-            .filter(|member| !replacing || member["node_uid"].is_null())
-            .take(width)
-            .collect();
-        require(
-            wave_members
-                .iter()
-                .all(|member| member["role"] == "agent" && member["node_uid"].is_null()),
-            Failure::Configuration,
-        )?;
-        let selected: Vec<_> = wave_members
-            .iter()
-            .map(|member| member["member"].clone())
-            .collect();
-        require(
-            !selected.is_empty() && selected.len() <= 16,
-            Failure::Configuration,
-        )?;
-        let previous_gate = if let Some(record) = records.last() {
-            let gate = record.gate.as_ref().ok_or(Failure::Busy)?;
-            json!({"id":record.boundary["id"],"gate_sha256":hash("broil-k3s-agent-wave-gate-v1",gate)?})
-        } else {
-            Value::Null
-        };
-        let id = if input["single"] == true {
-            batch.to_owned()
-        } else {
-            fresh()?
-        };
-        let boundary = json!({"schema":1,"kind":"agent-wave-boundary","scope":context.scope,
-            "owner":source_recipe["owner"],"id":id,"batch_id":batch,
-            "ordinal":records.len() + 1,"previous_gate":previous_gate,
-            "cluster":previous.first().ok_or(Failure::Ownership)?.owner["cluster"],
-            "members":members,"installed":installed,"selected":selected,
-            "agent_wave_size":context.selected.agent_wave_size});
-        schema::validate(&canonical(&boundary)?, "AgentWaveBoundary", 65_536)?;
-        (boundary.clone(), Some(boundary), false)
-    };
-    let selected = boundary["selected"].as_array().ok_or(Failure::Integrity)?;
-    let index = selected
-        .iter()
-        .position(|candidate| candidate == name)
-        .ok_or(Failure::Ownership)?;
-    let selected_len = selected.len();
-    let prior_count = if repeat { index + 1 } else { index };
-    let prior = (0..prior_count)
-        .map(|i| joining_operation(context, previous, &boundary, i))
-        .collect::<Result<Vec<_>>>()?;
-    let wave = json!({"id":boundary["id"],"index":index,
-        "boundary_sha256":hash("broil-k3s-agent-wave-boundary-v1", &boundary)?});
-    let longest_operation = format!("infra-operation-{}", "f".repeat(32));
-    let max_reference = json!({"operation":longest_operation,"sequence":4096});
-    let max_gate = json!({"schema":1,"kind":"agent-wave-gate","scope":boundary["scope"],
-        "owner":boundary["owner"],"id":boundary["id"],
-        "boundary_sha256":wave["boundary_sha256"],
-        "operations":vec![longest_operation.clone();selected_len],
-        "observer_operation":longest_operation,"agent_view_ref":max_reference,
-        "server_membership_refs":vec![max_reference;members.iter().filter(|m|m["role"] == "server").count()]});
-    schema::validate(&canonical(&max_gate)?, "AgentWaveGate", 65_536)?;
-    Ok((
-        wave,
-        boundary,
-        fresh_boundary,
-        prior,
-        !gate_complete && index + 1 == selected_len,
+    Ok(crate::k3s::host::guard::unit(
+        broil_core::k3s::Role::Agent,
+        owner,
     ))
 }
 
+
+use super::controller::Context;
+use super::join::{
+    Observer, class_name, completed, host_records, installation, installation_event,
+    installed_recipe, membership_round, owned_members, owner_with_uid, published_records,
+    readiness_of, reconstructed, recorded_identity, server_recipes,
+};
+use super::session::{Local, Opening, Recorder};
+use crate::k3s::host::procedures::{membership as host_membership, server as host_server, tokens};
+use broil_core::k3s::Role;
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn recipe_events(
-    context: &rpc::Context<'_>,
-    previous: &[Snapshot],
-    members: &Value,
-    resources: &[Value],
+fn declared_agent_recipe(
+    context: &Context<'_>,
+    owner: &Value,
+    creation: &Value,
+    members: &[Value],
+    selected: &Value,
+    installed: &[Value],
+    wave: &Value,
     operation: &str,
     attempt: &str,
-    source_recipe: &Value,
-    repeat: bool,
-    wave: &Value,
-) -> Result<Vec<Value>> {
-    let all = members.as_array().ok_or(Failure::Integrity)?;
-    let selected_machine = resources.get(1).ok_or(Failure::Integrity)?["machine"]
-        .as_str()
-        .ok_or(Failure::Integrity)?;
-    let selected = all
-        .iter()
-        .position(|m| m["machine"] == selected_machine)
-        .ok_or(Failure::Ownership)?;
-    require(all[selected]["role"] == "agent", Failure::Ownership)?;
-    let mut installed = Vec::new();
-    let mut events = Vec::new();
-    for (index, member) in all.iter().enumerate() {
-        if index >= selected || member["role"] == "backup" || member["node_uid"].is_null() {
-            continue;
-        }
-        let original = super::installation_recipe(context, previous, member, source_recipe)?;
-        let initial = std::ptr::eq(original, source_recipe);
-        let identity = recipe_identity(original)?;
-        let mut recipe = original.clone();
-        recipe["operation"] = json!(operation);
-        recipe["attempt"] = json!(attempt);
-        recipe["members"] = members.clone();
-        recipe["member"] = member.clone();
-        if !initial {
-            recipe["source"] = super::acting_first(all, &member["machine"])
-                .ok_or(Failure::Ownership)?
-                .clone();
-            recipe["installed"] = json!(installed);
-        }
-        require(recipe_identity(&recipe)? == identity, Failure::Ownership)?;
-        installed.push(json!({"member":member,"recipe_identity_sha256":identity}));
-        events.push(if member["role"] == "server" {
-            json!({"type":"server-recipe","recipe_kind":if initial {"initial"} else {"join"},"recipe":recipe})
-        } else {
-            json!({"type":"agent-recipe","recipe":recipe})
-        });
-    }
-    if repeat {
-        let original = prior_recipe(context, previous, &all[selected])?;
-        let mut recipe = original.clone();
-        recipe["operation"] = json!(operation);
-        recipe["attempt"] = json!(attempt);
-        recipe["members"] = members.clone();
-        recipe["member"] = all[selected].clone();
-        recipe["source"] = super::acting_first(all, &all[selected]["machine"])
-            .ok_or(Failure::Ownership)?
-            .clone();
-        recipe["installed"] = json!(installed);
-        if all[selected]["node_uid"].is_null() {
-            recipe["wave"] = wave.clone();
-        }
-        require(
-            recipe_identity(&recipe)? == recipe_identity(original)?,
-            Failure::Ownership,
-        )?;
-        events.push(json!({"type":"agent-join-recipe","recipe":recipe}));
-        return Ok(events);
-    }
-    let replacing = all[selected]["member"]
-        .as_str()
-        .is_some_and(|n| super::member::replacing(previous, n).is_some());
-    let marker_event = if replacing {
-        bootstrap::replacement_generation(context, previous, selected_machine)
-    } else {
-        bootstrap::selection_generation(context, previous, members, selected_machine)?
-    }
-    .ok_or(Failure::Readiness)?;
+) -> Result<Value> {
+    let owner_id = owner["owner"].as_str().ok_or(Failure::Integrity)?;
     let declared = context
         .selected
         .declaration
         .members
         .iter()
-        .find(|m| m.machine == selected_machine)
+        .find(|m| m.machine == selected["machine"])
         .ok_or(Failure::Configuration)?;
-    let base = server::rendered_config(
-        context,
-        source_recipe["owner"].as_str().ok_or(Failure::Integrity)?,
-        declared,
-    );
-    let config = json!({
-        "server":crate::k3s::origin(&context.selected.declaration.registration_endpoint),
-        "token-file":server::owner_path(source_recipe["owner"].as_str().ok_or(Failure::Integrity)?, "active/agent-token"),
-        "node-name":base["node-name"],"node-ip":base["node-ip"],
-        "node-label":base["node-label"],"node-taint":base["node-taint"],
-        "disable-default-registry-endpoint":true
+    let origin = crate::k3s::origin(&context.selected.declaration.registration_endpoint);
+    let node_ip = declared.node_ip.to_string();
+    let labels: Vec<(&str, &str)> = declared
+        .labels
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let taints: Vec<(&str, &str, &str)> = declared
+        .taints
+        .iter()
+        .map(|t| (t.key.as_str(), t.value.as_str(), server::effect(t.effect)))
+        .collect();
+    let bytes = crate::k3s::host::layout::agent_config(&crate::k3s::host::layout::AgentConfig {
+        owner: owner_id,
+        server: &origin,
+        name: &declared.name,
+        node_ip: &node_ip,
+        labels: &labels,
+        taints: &taints,
     });
-    let unit = unit_text(source_recipe["owner"].as_str().ok_or(Failure::Integrity)?)?;
-    let recipe = json!({"schema":3,"scope":context.scope,"owner":source_recipe["owner"],
-        "operation":operation,"attempt":attempt,
-        "source":super::acting_first(all, &all[selected]["machine"]).ok_or(Failure::Ownership)?,
-        "member":all[selected],
-        "members":members,"cluster":previous.first().ok_or(Failure::Ownership)?.owner["cluster"],
-        "installed":installed,"wave":wave,
-        "assets":{"generation":marker_event["event"]["resource"]["generation"],
-                  "marker_sha256":protocol::digest(&canonical(&marker_event["event"]["marker"])?),},
-        "input":{"generation":resources[1]["generation"]},"source_input":resources[0],
-        "version":source_recipe["version"],"executable":source_recipe["executable"],
-        "archive":source_recipe["archive"],"guard_sha256":source_recipe["guard_sha256"],
+    let config: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::Integrity)?;
+    let list = crate::k3s::host::guard::checksum_list(Role::Agent, owner_id, &bytes);
+    let unit = unit_text(owner_id)?;
+    let recipe = json!({"schema":4,"scope":context.scope,"owner":owner_id,
+        "operation":operation,"attempt":attempt,"source":members[0],"member":selected,
+        "members":members,"cluster":owner["cluster"],"installed":installed,"wave":wave,
+        "version":creation["version"],"executable":creation["executable"],
+        "archive":creation["archive"],
+        "guard_sha256":crate::k3s::host::guard::guard_sha256(&list),
         "unit_sha256":protocol::digest(unit.as_bytes()),
-        "config":config,"api_endpoint":source_recipe["api_endpoint"]});
+        "config":config,"api_endpoint":creation["api_endpoint"]});
     schema::validate(&canonical(&recipe)?, "AgentJoinRecipe", 65_536)?;
-    recipe_hash(&recipe)?;
-    recipe_identity(&recipe)?;
-    events.push(json!({"type":"agent-join-recipe","recipe":recipe}));
-    Ok(events)
+    Ok(recipe)
 }
 
-pub(super) fn preflight(
-    context: &rpc::Context<'_>,
+#[allow(clippy::too_many_arguments)]
+fn agent_wave(
+    context: &Context<'_>,
+    history: &[Snapshot],
+    waves: &[WaveRecord],
     owner: &Value,
-    request: &Value,
-    attempt: &Value,
-    events: &[Value],
     members: &[Value],
-) -> Result<()> {
-    let length = |value: &Value| -> Result<usize> { Ok(canonical(value)?.len()) };
-    let add = |parts: &[usize]| -> Result<usize> {
-        parts.iter().try_fold(0usize, |total, part| {
-            total.checked_add(*part).ok_or(Failure::Bound)
+    selected: &Value,
+    repeat: bool,
+    batch: (&str, usize, bool),
+) -> Result<(Value, bool, bool)> {
+    let name = &selected["member"];
+    let matching: Vec<_> = waves
+        .iter()
+        .filter(|r| {
+            r.boundary["selected"]
+                .as_array()
+                .is_some_and(|s| s.contains(name))
         })
+        .collect();
+    require(matching.len() <= 1, Failure::Ownership)?;
+    if let Some(record) = matching.first() {
+        let original = record.boundary["members"]
+            .as_array()
+            .ok_or(Failure::Integrity)?;
+        let unpublished = |m: &Value| {
+            let mut m = m.clone();
+            m["node_uid"] = Value::Null;
+            m
+        };
+        require(
+            record.boundary["owner"] == owner["owner"]
+                && record.boundary["cluster"] == owner["cluster"]
+                && original.len() == members.len()
+                && original
+                    .iter()
+                    .zip(members)
+                    .all(|(a, b)| unpublished(a) == unpublished(b)),
+            Failure::Ownership,
+        )?;
+        return Ok((record.boundary.clone(), false, record.gate.is_some()));
+    }
+    let (batch_id, width, single) = batch;
+    require(
+        !repeat && waves.last().is_none_or(|r| r.gate.is_some()),
+        Failure::Readiness,
+    )?;
+    let pending = members
+        .iter()
+        .position(|m| m["node_uid"].is_null())
+        .ok_or(Failure::Configuration)?;
+    require(
+        members[pending]["machine"] == selected["machine"],
+        Failure::Configuration,
+    )?;
+    let mut installed = Vec::new();
+    for member in &members[..pending] {
+        let (recipe, _) = installed_recipe(history, member)?;
+        installed.push(json!({"member":member,"recipe_identity_sha256":recipe_identity(&recipe)?}));
+    }
+    let chosen: Vec<Value> = members[pending..]
+        .iter()
+        .take(width.min(usize::from(context.selected.agent_wave_size)))
+        .take_while(|m| m["role"] == "agent" && m["node_uid"].is_null())
+        .map(|m| m["member"].clone())
+        .collect();
+    let previous_gate = match waves.last() {
+        Some(record) => {
+            let gate = record.gate.as_ref().ok_or(Failure::Readiness)?;
+            json!({"id":record.boundary["id"],"gate_sha256":hash("broil-k3s-agent-wave-gate-v1",gate)?})
+        }
+        None => Value::Null,
     };
-    let request_bytes = canonical(request)?;
-    schema::validate(&request_bytes, "request", 262_144)?;
-    require(
-        request_bytes.len() < 262_144 && members.len() <= 128,
-        Failure::Bound,
-    )?;
-    let attempt_bytes = canonical(attempt)?;
-    schema::validate(&attempt_bytes, "attempt", 65_536)?;
-    require(attempt_bytes.len() < 65_536, Failure::Bound)?;
-    let owner_bytes = canonical(owner)?;
-    schema::validate(&owner_bytes, "owner", 65_536)?;
-    require(owner_bytes.len() < 65_536, Failure::Bound)?;
-    let mut recipe_bytes = 0;
-    let mut recipe_records = 0;
-    for event in events {
-        recipe_bytes = recipe_bytes.max(length(&event["recipe"])?);
-        let observation = json!({"schema":1,"kind":"observation","scope":context.scope,
-            "owner":request["owner"],"operation":request["operation"],"sequence":4096,
-            "recorded_ms":u64::MAX,"producer_ms":null,
-            "source":{"kind":"controller","machine":null},"attempt":attempt["attempt"],
-            "step":null,"dispatch":null,"event":event});
-        let bytes = canonical(&observation)?;
-        schema::validate(&bytes, "observation", 65_536)?;
-        require(bytes.len() < 65_536, Failure::Bound)?;
-        recipe_records = add(&[recipe_records, bytes.len() + 1])?;
-    }
-    let mut binding_bytes = 0;
-    for member in members {
-        let binding = json!({"scope":context.scope,"owner":request["owner"],
-            "operation":request["operation"],"attempt":attempt["attempt"],
-            "step":u32::MAX,"dispatch":"f".repeat(32),"recipient":member,
-            "receiver_generation":u64::MAX,"request_sha256":"f".repeat(64),
-            "participants_sha256":request["participants_sha256"],"fingerprints":context.fingerprints});
-        binding_bytes = binding_bytes.max(length(&binding)?);
-    }
-    require(binding_bytes <= 4096, Failure::Bound)?;
-    require(
-        add(&[binding_bytes * 3, recipe_bytes, 16_384, 2048])? < 65_536,
-        Failure::Bound,
-    )?;
-    require(
-        add(&[binding_bytes, recipe_bytes, 16_384, 8196, 2048])? <= 65_536,
-        Failure::Bound,
-    )?;
-    let count = attempt["steps"].as_array().ok_or(Failure::Integrity)?.len();
-    require(count <= 1024, Failure::Bound)?;
-    let servers = members.iter().filter(|m| m["role"] == "server").count();
-    let repeat = request["consumer"].is_null();
-    let lifecycle_slots = 3 * servers + if repeat { 6 } else { 10 };
-    let membership_slots = 2 * servers + if repeat { 4 } else { 6 };
-    let fixed_slot = add(&[binding_bytes * 3, 2048])?;
-    let report_bound = add(&[
-        request_bytes.len() + 1,
-        attempt_bytes.len() + 1,
-        owner_bytes.len() + 1,
-        recipe_records * 2,
-        count.checked_mul(fixed_slot).ok_or(Failure::Bound)?,
-        lifecycle_slots
-            .checked_mul(recipe_bytes * 2)
-            .ok_or(Failure::Bound)?,
-        membership_slots.checked_mul(16_384).ok_or(Failure::Bound)?,
-    ])?;
-    require(report_bound <= 1_048_576, Failure::Bound)
+    let boundary = json!({"schema":1,"kind":"agent-wave-boundary","scope":context.scope,
+        "owner":owner["owner"],"id":if single { batch_id.to_owned() } else { fresh()? },
+        "batch_id":batch_id,"ordinal":waves.len() + 1,"previous_gate":previous_gate,
+        "cluster":owner["cluster"],"members":members,"installed":installed,"selected":chosen,
+        "agent_wave_size":context.selected.agent_wave_size});
+    schema::validate(&canonical(&boundary)?, "AgentWaveBoundary", 65_536)?;
+    Ok((boundary, true, false))
 }
 
-impl Session<'_> {
-    pub(super) async fn join_agent(mut self) -> super::ExecutionResult<Snapshot> {
-        let result = self.join_agent_work().await;
-        self.local.complete(result, &self.context.clock).await
+fn check_view(
+    context: &Context<'_>,
+    owner: &Value,
+    members: &[Value],
+    view: &Value,
+    selected: &Value,
+    started: bool,
+) -> Result<()> {
+    require(
+        view["cluster"] == owner["cluster"]
+            && view["observer"] == members[0]
+            && view["foreign"].as_array().is_some_and(Vec::is_empty)
+            && view["members"]
+                .as_array()
+                .is_some_and(|e| e.len() == members.len()),
+        Failure::Ownership,
+    )?;
+    for (index, member) in members.iter().enumerate() {
+        let entry = &view["members"][index];
+        require(entry["member"] == *member, Failure::Integrity)?;
+        let is_selected = member["machine"] == selected["machine"];
+        if member["node_uid"].is_string() || is_selected && started {
+            require(entry["present"] == true, Failure::Readiness)?;
+            if member["node_uid"].is_string() {
+                require(entry["uid"] == member["node_uid"], Failure::Ownership)?;
+            }
+            require(
+                entry["roles"] == json!([member["role"]]),
+                Failure::Ownership,
+            )?;
+            let (labels, taints) = super::network::declared(context, member)?;
+            require(entry["labels"] == labels, Failure::Ownership)?;
+            match super::network::taint_difference(&entry["taints"], &taints) {
+                super::network::TaintDifference::None => {}
+                super::network::TaintDifference::Condition => return Err(Failure::Readiness),
+                super::network::TaintDifference::Other => return Err(Failure::Ownership),
+            }
+            require(entry["ready"] == true, Failure::Readiness)?;
+        } else {
+            require(entry["present"] == false, Failure::Ownership)?;
+        }
     }
+    Ok(())
+}
 
-    async fn restart_replaced(&mut self, selected: usize, inspected: Option<u64>) -> Result<()> {
-        let (recipe, sequence) = self.agent_recipe()?;
-        let inspected = inspected.ok_or(Failure::Integrity)?;
-        let old = self
-            .local
-            .snapshot()?
-            .observations
+#[allow(clippy::too_many_arguments)]
+async fn source_view(
+    context: &Context<'_>,
+    op: &mut Recorder<'_>,
+    owner: &Value,
+    history: &[Snapshot],
+    members: &[Value],
+    selected: &Value,
+    started: bool,
+) -> Result<(Value, Value)> {
+    let first = &members[0];
+    let records = published_records(context, owner, history, first)?;
+    let version = context.selected.declaration.version.clone();
+    let index = members
+        .iter()
+        .position(|m| m["machine"] == selected["machine"])
+        .ok_or(Failure::Integrity)?;
+    let required: Vec<(usize, Value)> = members
+        .iter()
+        .enumerate()
+        .filter(|(i, m)| m["node_uid"].is_string() || started && *i == index)
+        .map(|(i, m)| Ok((i, super::network::declared(context, m)?.1)))
+        .collect::<Result<_>>()?;
+    let (step, view) = op
+        .procedure(context, first, "observe-agent-membership", async |host| {
+            loop {
+                let view = host_membership::observe_agent_membership(
+                    host, &records, first, members, &version,
+                )
+                .await?;
+                let waiting = required.iter().any(|(i, declared)| {
+                    let entry = &view["members"][*i];
+                    entry["present"] != true
+                        || entry["ready"] != true
+                        || super::network::taint_difference(&entry["taints"], declared)
+                            == super::network::TaintDifference::Condition
+                });
+                let next = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                if !waiting || next >= host.deadline() {
+                    return Ok(view);
+                }
+                tokio::time::sleep_until(next).await;
+            }
+        })
+        .await?;
+    op.observe(&step, first, json!({"type":"agent-membership","view":view}))
+        .await?;
+    let sequence = super::join::last_sequence(op)?;
+    check_view(context, owner, members, &view, selected, started)?;
+    Ok((view, sequence))
+}
+
+struct AgentSelection {
+    owner: Value,
+    history: Vec<Snapshot>,
+    members: Vec<Value>,
+    index: usize,
+    repeat: bool,
+    boundary: Value,
+    gate_needed: bool,
+}
+
+pub(super) async fn agent_join(
+    project: &broil_config::LoadedProject,
+    policy: super::super::Policy,
+    target: &str,
+    destination: &str,
+    batch: Option<(&str, usize)>,
+) -> super::ExecutionResult<Snapshot> {
+    let context = Context::new(project, policy, target)?;
+    let mut local = Local::open(&context)?;
+    let result = async {
+        context.check()?;
+        let (history, waves) = local.work(|store| store.agent_context()).await?;
+        let owner = Recorder::owner(&mut local)
+            .await?
+            .ok_or(Failure::Readiness)?;
+        let members = owned_members(&context, &owner)?;
+        let repeat = join_selection(&members, destination)?;
+        let index = members
             .iter()
-            .find(|o| o["sequence"] == inspected)
-            .ok_or(Failure::Integrity)?["event"]["identity"]["node_uid"]
-            .clone();
-        require(old.is_string(), Failure::Ownership)?;
-        let payload = json!({"recipe":recipe,"expected":{"node_uid":old,"pods":null,"after":null,
-            "view":null},"wait_ms":null});
-        self.member_step(
-            selected,
-            "start-member",
-            payload,
-            vec![json!(sequence), json!(inspected)],
-        )
-        .await?;
-        let (post_start_view, post_start_sequence) = self.agent_view(selected, true).await?;
-        let step = self.next_step;
-        let observed = self
-            .lifecycle_dispatch(
-                step,
-                selected,
-                "observe-agent",
-                json!({"recipe":recipe,"identity":null,"agent_view":post_start_view}),
-                vec![json!(sequence), json!(post_start_sequence)],
-                false,
-            )
-            .await?;
-        let identity = observed.result["identity"].clone();
-        require(
-            observed.result["installation"]["class"] == "owned"
-                && identity["node_uid"].is_string()
-                && identity["node_uid"] != old,
-            Failure::Readiness,
+            .position(|m| m["machine"] == destination)
+            .ok_or(Failure::Configuration)?;
+        let single = fresh()?;
+        let (batch_id, width, single) = match batch {
+            Some((id, width)) => (id.to_owned(), width, false),
+            None => (single, 1, true),
+        };
+        let (boundary, new, gated) = agent_wave(
+            &context,
+            &history,
+            &waves,
+            &owner,
+            &members,
+            &members[index],
+            repeat,
+            (&batch_id, width, single),
         )?;
-        let installation = observed.observation.ok_or(Failure::Integrity)?;
-        self.next_step += 1;
-        let (view, view_sequence) = self.agent_view(selected, true).await?;
-        require(
-            view == post_start_view
-                && identity["cluster"] == view["cluster"]
-                && identity["node_uid"] == view["members"][selected]["uid"],
-            Failure::Readiness,
-        )?;
-        let step = self.next_step;
-        self.lifecycle_dispatch(
-            step,
-            selected,
-            "publish-agent",
-            json!({"recipe":recipe,"identity":identity,"agent_view":view}),
-            vec![
-                json!(sequence),
-                json!(post_start_sequence),
-                json!(installation),
-                json!(view_sequence),
-            ],
-            true,
-        )
-        .await?;
-        self.next_step += 1;
-        let snapshot = self.local.snapshot()?;
-        let owner = server::published_owner(&snapshot.owner, selected, &identity)?;
-        let operation = snapshot.request["operation"]
+        let selected = boundary["selected"].as_array().ok_or(Failure::Integrity)?;
+        let position = selected
+            .iter()
+            .position(|n| *n == members[index]["member"])
+            .ok_or(Failure::Ownership)?;
+        for name in &selected[..position] {
+            require(
+                members
+                    .iter()
+                    .any(|m| m["member"] == *name && m["node_uid"].is_string()),
+                Failure::Readiness,
+            )?;
+        }
+        if new {
+            let record = boundary.clone();
+            local.work(move |store| store.wave_boundary(record)).await?;
+        }
+        let name = members[index]["member"]
             .as_str()
             .ok_or(Failure::Integrity)?
             .to_owned();
-        self.local
-            .work(move |store| store.replace_owner(owner, &operation))
-            .await
-    }
-
-    fn agent_recipe(&self) -> Result<(Value, u64)> {
-        let event = self
-            .local
-            .snapshot()?
-            .observations
-            .iter()
-            .find(|o| o["event"]["type"] == "agent-join-recipe")
-            .ok_or(Failure::Integrity)?;
-        Ok((
-            event["event"]["recipe"].clone(),
-            event["sequence"].as_u64().ok_or(Failure::Integrity)?,
-        ))
-    }
-
-    async fn agent_view(
-        &mut self,
-        selected: usize,
-        selected_present: bool,
-    ) -> Result<(Value, u64)> {
-        let (recipe, sequence) = self.agent_recipe()?;
-        let step = self.next_step;
-        let previous = self
-            .local
-            .snapshot()?
-            .observations
-            .iter()
-            .rev()
-            .find(|o| o["event"]["type"] == "agent-membership")
-            .map(|o| o["sequence"].clone());
-        let mut references = vec![json!(sequence)];
-        if let Some(previous) = previous {
-            references.push(previous);
-        }
-        self.agent_view_wait = selected_present;
-        let observer = self
-            .members
-            .iter()
-            .position(|m| Some(m) == super::acting_first(&self.members, &Value::Null))
-            .ok_or(Failure::Ownership)?;
-        let dispatched = self
-            .lifecycle_dispatch(
-                step,
-                observer,
-                "observe-agent-membership",
-                json!({"recipe":recipe,"identity":null,"agent_view":null}),
-                references,
-                false,
-            )
-            .await;
-        self.agent_view_wait = false;
-        let result = dispatched?;
-        self.next_step += 1;
-        let view = result.result["agent_view"].clone();
-        require(
-            view["cluster"] == self.local.snapshot()?.request["cluster"]
-                && view["observer"] == self.members[observer]
-                && view["foreign"] == json!([]),
-            Failure::Ownership,
-        )?;
-        let entries = view["members"].as_array().ok_or(Failure::Integrity)?;
-        require(entries.len() == self.members.len(), Failure::Readiness)?;
-        for (index, (member, entry)) in self.members.iter().zip(entries).enumerate() {
-            require(entry["member"] == *member, Failure::Ownership)?;
-            if member["role"] == "backup" || member["node_uid"].is_null() && index != selected {
-                require(
-                    entry["present"] == false
-                        && entry["uid"].is_null()
-                        && entry["ready"] == false
-                        && entry["roles"] == json!([])
-                        && entry["labels"] == json!([])
-                        && entry["taints"] == json!([]),
-                    Failure::Ownership,
-                )?;
-                continue;
-            }
-            if index == selected && member["node_uid"].is_null() && !selected_present {
-                require(
-                    entry["present"] == false && entry["uid"].is_null(),
-                    Failure::Ownership,
-                )?;
-                continue;
-            }
-            let role = if member["role"] == "server" {
-                "server"
+        let selection = AgentSelection {
+            owner: owner.clone(),
+            history,
+            members: members.clone(),
+            index,
+            repeat,
+            gate_needed: !gated && position + 1 == selected.len(),
+            boundary,
+        };
+        let opening = Opening {
+            action: "join-agent",
+            members: json!(members),
+            cluster: owner["cluster"].clone(),
+            resources: json!([]),
+            rerun: if single {
+                format!("k3s node join {target} {name}")
             } else {
-                "agent"
-            };
-            require(
-                entry["present"] == true
-                    && entry["ready"] == true
-                    && entry["roles"] == json!([role])
-                    && (member["node_uid"].is_null()
-                        && index == selected
-                        && entry["uid"].is_string()
-                        || entry["uid"] == member["node_uid"]),
-                Failure::Readiness,
-            )?;
-            let declared = self
-                .context
-                .selected
-                .declaration
-                .members
-                .iter()
-                .find(|d| d.machine == member["machine"])
-                .ok_or(Failure::Configuration)?;
-            let config = server::rendered_config(
-                &self.context,
-                self.local.snapshot()?.request["owner"]
-                    .as_str()
-                    .ok_or(Failure::Integrity)?,
-                declared,
-            );
-            require(
-                entry["labels"] == config["node-label"] && entry["taints"] == config["node-taint"],
-                Failure::Ownership,
-            )?;
-        }
-        let event = self
-            .local
-            .snapshot()?
-            .observations
-            .iter()
-            .rev()
-            .find(|o| o["step"] == step && o["event"]["type"] == "agent-membership")
-            .ok_or(Failure::Integrity)?;
-        Ok((view, event["sequence"].as_u64().ok_or(Failure::Integrity)?))
-    }
-
-    async fn join_agent_work(&mut self) -> Result<Snapshot> {
-        let request = &self.local.snapshot()?.request;
-        require(request["action"] == "join-agent", Failure::Capability)?;
-        let pair = request["resources"]
-            .as_array()
-            .ok_or(Failure::Integrity)?
-            .clone();
-        require(
-            pair.len() == 2
-                && (request["consumer"].is_null()
-                    || super::acting_first(&self.members, &pair[1]["machine"])
-                        .is_some_and(|m| m["machine"] == pair[0]["machine"])),
-            Failure::Ownership,
-        )?;
-        let selected = self
-            .members
-            .iter()
-            .position(|m| m["machine"] == pair[1]["machine"])
-            .ok_or(Failure::Integrity)?;
-        let servers: Vec<_> = self
-            .members
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| (m["role"] == "server").then_some(i))
-            .collect();
-        let repeat = request["consumer"].is_null();
-        let same = repeat && self.members[selected]["node_uid"].is_null();
-        require(
-            matches!(servers.len(), 1 | 3)
-                && self.members[selected]["role"] == "agent"
-                && (same || repeat == self.members[selected]["node_uid"].is_string()),
-            Failure::Ownership,
-        )?;
-        let cluster = request["cluster"].clone();
-        let mut order: Vec<_> = (0..self.members.len()).collect();
-        order.sort_by(|a, b| {
-            self.members[*a]["machine"]
-                .as_str()
-                .cmp(&self.members[*b]["machine"].as_str())
-        });
-        for &index in &order {
-            let owner = self
-                .inspect_step(index, "owner", Value::Null, Value::Null)
-                .await?;
-            require(
-                owner["status"] == "ok"
-                    && owner["data"]["claim"]["active_attempt"].is_null()
-                    && owner["data"]["ownership"]["cluster"] == cluster
-                    && ["machine", "member", "role", "node_uid"].iter().all(|key| {
-                        owner["data"]["ownership"]["machine"][*key] == self.members[index][*key]
-                            || same && index == selected && *key == "node_uid"
-                    }),
-                Failure::Ownership,
-            )?;
-            self.generations[index] = owner["data"]["claim"]["generation"]
-                .as_u64()
-                .ok_or(Failure::Integrity)?;
-            let writer = self
-                .inspect_step(index, "writer", Value::Null, Value::Null)
-                .await?;
-            require(
-                matches!(writer["status"].as_str(), Some("ok" | "absent")),
-                Failure::Ownership,
-            )?;
-        }
-        for &index in &servers {
-            let (recipe, kind, sequence) = self.join_recipe(index, false)?;
-            let tag = if kind == "initial" {
-                "inspect-installation"
-            } else {
-                "inspect-owned-server"
-            };
-            let payload = if kind == "initial" {
-                json!({"recipe":recipe,"identity":null})
-            } else {
-                json!({"recipe_kind":kind,"recipe":recipe,"identity":null,"membership":null,"removed":null})
-            };
-            let step = self.next_step;
-            let result = self
-                .lifecycle_dispatch(step, index, tag, payload, vec![json!(sequence)], false)
-                .await?;
-            require(
-                result.result["installation"]["class"] == "owned",
-                Failure::Ownership,
-            )?;
-            self.next_step += 1;
-        }
-        let (recipe, sequence) = self.agent_recipe()?;
-        let step = self.next_step;
-        let result = self
-            .lifecycle_dispatch(
-                step,
-                selected,
-                "inspect-agent",
-                json!({"recipe":recipe,"identity":null,"agent_view":null}),
-                vec![json!(sequence)],
-                false,
-            )
-            .await?;
-        let inspected = result.observation;
-        require(
-            result.result["installation"]["class"] == if repeat { "owned" } else { "absent" },
-            Failure::Ownership,
-        )?;
-        self.next_step += 1;
-        if !repeat {
-            for resource in &pair {
-                let index = self
-                    .members
-                    .iter()
-                    .position(|m| m["machine"] == resource["machine"])
-                    .ok_or(Failure::Integrity)?;
-                let result = self
-                    .inspect_step(index, "resource", Value::Null, resource.clone())
-                    .await?;
-                require(result["status"] == "absent", Failure::Ownership)?;
-            }
-        }
-        self.agent_view(selected, repeat && !same).await?;
-        for &index in &order {
-            self.dispatch(
-                index,
-                "reserve-owner",
-                json!({"members":self.members,"excluded":null,"cluster":cluster,
-                "fingerprints":self.context.fingerprints}),
-                Vec::new(),
-            )
-            .await?;
-        }
-        for &index in &order {
-            self.dispatch(
-                index,
-                "acquire-writer",
-                super::session::acquire_payload(self.local.snapshot()?, &self.members)?,
-                Vec::new(),
-            )
-            .await?;
-        }
-        self.acquired()?;
-        self.mode = Mode::Work;
-        self.membership_round(&servers, servers.len(), false)
-            .await?;
-        self.agent_view(selected, repeat && !same).await?;
-        if same {
-            self.restart_replaced(selected, inspected).await?;
-        } else if repeat {
-            let (recipe, sequence) = self.agent_recipe()?;
-            let (view, view_sequence) = self.agent_view(selected, true).await?;
-            let step = self.next_step;
-            let result = self
-                .lifecycle_dispatch(
-                    step,
-                    selected,
-                    "observe-agent",
-                    json!({"recipe":recipe,"identity":null,"agent_view":view}),
-                    vec![json!(sequence), json!(view_sequence)],
-                    false,
-                )
-                .await?;
-            require(
-                result.result["installation"]["class"] == "owned"
-                    && result.result["identity"]["node_uid"] == self.members[selected]["node_uid"],
-                Failure::Readiness,
-            )?;
-            self.next_step += 1;
-        } else {
-            self.consume().await?;
-            for resource in &pair {
-                let index = self
-                    .members
-                    .iter()
-                    .position(|m| m["machine"] == resource["machine"])
-                    .ok_or(Failure::Integrity)?;
-                let result = self
-                    .inspect_step(index, "resource", Value::Null, resource.clone())
-                    .await?;
-                require(
-                    result["status"] == "ok"
-                        && result["data"]["resource"]["identity"].is_array()
-                        && result["data"]["resource"]["inactive"] == true,
-                    Failure::Ownership,
-                )?;
-            }
-            let (recipe, sequence) = self.agent_recipe()?;
-            let payload = || json!({"recipe":recipe,"identity":null,"agent_view":null});
-            let step = self.next_step;
-            self.lifecycle_dispatch(
-                step,
-                selected,
-                "activate-agent",
-                payload(),
-                vec![json!(sequence)],
-                true,
-            )
-            .await?;
-            self.next_step += 1;
-            self.pre_start_render(selected).await?;
-            let (_, before_start_sequence) = self.agent_view(selected, false).await?;
-            let step = self.next_step;
-            self.lifecycle_dispatch(
-                step,
-                selected,
-                "start-agent",
-                payload(),
-                vec![json!(sequence), json!(before_start_sequence)],
-                true,
-            )
-            .await?;
-            self.next_step += 1;
-            let (post_start_view, post_start_sequence) = self.agent_view(selected, true).await?;
-            let step = self.next_step;
-            let observed = self
-                .lifecycle_dispatch(
-                    step,
-                    selected,
-                    "observe-agent",
-                    json!({"recipe":recipe,"identity":null,"agent_view":post_start_view}),
-                    vec![json!(sequence), json!(post_start_sequence)],
-                    false,
-                )
-                .await?;
-            require(
-                observed.result["installation"]["class"] == "started"
-                    && observed.result["identity"]["node_uid"].is_string(),
-                Failure::Readiness,
-            )?;
-            let identity = observed.result["identity"].clone();
-            let installation = observed.observation.ok_or(Failure::Integrity)?;
-            self.next_step += 1;
-            let (view, view_sequence) = self.agent_view(selected, true).await?;
-            require(
-                view == post_start_view
-                    && identity["cluster"] == view["cluster"]
-                    && identity["node_uid"] == view["members"][selected]["uid"],
-                Failure::Readiness,
-            )?;
-            let observed_step = self
-                .local
-                .snapshot()?
-                .steps
-                .iter()
-                .find(|record| record["step"] == step)
-                .ok_or(Failure::Integrity)?;
-            require(
-                observed_step["payload_observations"] == json!([sequence, post_start_sequence])
-                    && sequence < post_start_sequence
-                    && post_start_sequence < installation
-                    && installation < view_sequence,
-                Failure::Integrity,
-            )?;
-            let step = self.next_step;
-            let references = vec![
-                json!(sequence),
-                json!(post_start_sequence),
-                json!(installation),
-                json!(view_sequence),
-            ];
-            self.lifecycle_dispatch(
-                step,
-                selected,
-                "publish-agent",
-                json!({"recipe":recipe,"identity":identity,"agent_view":view}),
-                references,
-                true,
-            )
-            .await?;
-            self.next_step += 1;
-            let snapshot = self.local.snapshot()?;
-            let mut owner = server::published_owner(&snapshot.owner, selected, &identity)?;
-            owner["resources"]
-                .as_array_mut()
-                .ok_or(Failure::Integrity)?
-                .extend(pair);
+                format!("k3s node join-agents {target}")
+            },
+        };
+        let mut op = Recorder::begin(&context, &mut local, &owner, opening).await?;
+        let run = Box::pin(agent_steps(&context, &mut op, &selection, position)).await;
+        op.end(&run).await?;
+        let refs = run?;
+        let snapshot = local.snapshot()?.clone();
+        if let Some((view, servers)) = refs {
             let operation = snapshot.request["operation"]
                 .as_str()
-                .ok_or(Failure::Integrity)?
-                .to_owned();
-            self.local
-                .work(move |store| store.replace_owner(owner, &operation))
-                .await?;
-        }
-        let gate_refs = if self.wave_gate_needed {
-            let (_, view_sequence) = self.agent_view(selected, true).await?;
-            let server_sequences = self
-                .membership_round(&servers, servers.len(), false)
-                .await?;
-            Some((view_sequence, server_sequences))
-        } else {
-            None
-        };
-        let settled = self.settle(&order).await?;
-        if let Some((view_sequence, server_sequences)) = gate_refs {
-            let boundary = self.wave_boundary.as_ref().ok_or(Failure::Integrity)?;
-            let operation = settled.request["operation"]
-                .as_str()
                 .ok_or(Failure::Integrity)?;
-            let mut operations = self.wave_operations.clone();
-            if !repeat || same {
-                operations.push(operation.to_owned());
+            let mut operations = Vec::new();
+            for name in &selection.boundary["selected"]
+                .as_array()
+                .ok_or(Failure::Integrity)?[..position]
+            {
+                operations.push(json!(wave_joiner(
+                    &selection.history,
+                    &selection.boundary,
+                    name
+                )?));
             }
-            let gate = json!({"schema":1,"kind":"agent-wave-gate","scope":self.context.scope,
-                "owner":settled.request["owner"],"id":boundary["id"],
-                "boundary_sha256":hash("broil-k3s-agent-wave-boundary-v1", boundary)?,
+            operations.push(json!(if repeat {
+                wave_joiner(&selection.history, &selection.boundary, &json!(name))?
+            } else {
+                operation.to_owned()
+            }));
+            let gate = json!({"schema":1,"kind":"agent-wave-gate","scope":context.scope,
+                "owner":owner["owner"],"id":selection.boundary["id"],
+                "boundary_sha256":hash("broil-k3s-agent-wave-boundary-v1", &selection.boundary)?,
                 "operations":operations,"observer_operation":operation,
-                "agent_view_ref":{"operation":operation,"sequence":view_sequence},
-                "server_membership_refs":server_sequences.into_iter().map(|sequence|
+                "agent_view_ref":{"operation":operation,"sequence":view},
+                "server_membership_refs":servers.into_iter().map(|sequence|
                     json!({"operation":operation,"sequence":sequence})).collect::<Vec<_>>()});
             schema::validate(&canonical(&gate)?, "AgentWaveGate", 65_536)?;
-            self.local.work(move |store| store.wave_gate(gate)).await?;
+            local.work(move |store| store.wave_gate(gate)).await?;
         }
-        Ok(settled)
+        Ok(snapshot)
     }
+    .await;
+    local.complete(result, &context.clock).await
+}
+
+fn wave_joiner(history: &[Snapshot], boundary: &Value, name: &Value) -> Result<String> {
+    let boundary_sha256 = hash("broil-k3s-agent-wave-boundary-v1", boundary)?;
+    history
+        .iter()
+        .filter(|s| s.request["action"] == "join-agent" && completed(s))
+        .filter(|s| {
+            s.observations.iter().any(|o| {
+                let recipe = &o["event"]["recipe"];
+                o["event"]["type"] == "agent-join-recipe"
+                    && recipe["wave"]["id"] == boundary["id"]
+                    && recipe["wave"]["boundary_sha256"] == boundary_sha256
+                    && recipe["member"]["member"] == *name
+                    && recipe["member"]["node_uid"].is_null()
+            })
+        })
+        .max_by_key(|s| s.request["sequence"].as_u64())
+        .and_then(|s| s.request["operation"].as_str().map(str::to_owned))
+        .ok_or(Failure::Ownership)
+}
+
+async fn agent_steps(
+    context: &Context<'_>,
+    op: &mut Recorder<'_>,
+    selection: &AgentSelection,
+    position: usize,
+) -> Result<Option<(Value, Vec<Value>)>> {
+    use host_server::Class;
+    let AgentSelection {
+        owner,
+        history,
+        members,
+        index,
+        repeat,
+        boundary,
+        gate_needed,
+    } = selection;
+    let (index, repeat) = (*index, *repeat);
+    let operation = op.operation().to_owned();
+    let attempt = op.local.snapshot()?.attempts[0]["attempt"]
+        .as_str()
+        .ok_or(Failure::Integrity)?
+        .to_owned();
+    let selected = members[index].clone();
+    let servers: Vec<Value> = members
+        .iter()
+        .filter(|m| m["role"] == "server")
+        .cloned()
+        .collect();
+    let (events, _) = server_recipes(history, &servers, members, &operation, &attempt)?;
+    let mut installed = Vec::new();
+    for member in members[..index].iter() {
+        let (recipe, _) = installed_recipe(history, member)?;
+        installed.push(json!({"member":member,"recipe_identity_sha256":recipe_identity(&recipe)?}));
+    }
+    let wave = json!({"id":boundary["id"],"index":position,
+        "boundary_sha256":hash("broil-k3s-agent-wave-boundary-v1", boundary)?});
+    let (creation, _) = installed_recipe(history, &servers[0])?;
+    let declared = declared_agent_recipe(
+        context, owner, &creation, members, &selected, &installed, &wave, &operation, &attempt,
+    )?;
+    let recipe = if repeat {
+        let (original, kind) = installed_recipe(history, &selected)?;
+        require(kind == "agent", Failure::Ownership)?;
+        let mut recipe = reconstructed(
+            &original, &selected, members, &installed, &operation, &attempt,
+        )?;
+        recipe["wave"] = wave.clone();
+        recipe
+    } else {
+        declared.clone()
+    };
+    require(
+        recipe_identity(&recipe)? == recipe_identity(&declared)?,
+        Failure::Ownership,
+    )?;
+    for event in events {
+        op.event(event).await?;
+    }
+    op.event(json!({"type":"agent-join-recipe","recipe":recipe}))
+        .await?;
+    for member in &servers {
+        let records = published_records(context, owner, history, member)?;
+        let expected = installation(&installed_recipe(history, member)?.0, Role::Server)?;
+        let (step, found) = op
+            .procedure(context, member, "inspect-owned-server", async |host| {
+                host_server::inspect_installation(host, &records, &expected).await
+            })
+            .await?;
+        op.observe(
+            &step,
+            member,
+            installation_event(
+                member,
+                class_name(found.class),
+                "published",
+                readiness_of(None),
+                None,
+            ),
+        )
+        .await?;
+        require(found.class == Class::Owned, Failure::Ownership)?;
+    }
+    let target = installation(&recipe, Role::Agent)?;
+    let unpublished = {
+        let mut m = selected.clone();
+        m["node_uid"] = Value::Null;
+        m
+    };
+    let records = host_records(context, owner, &unpublished, None);
+    let (step, found) = op
+        .procedure(context, &selected, "inspect-agent", async |host| {
+            host_server::inspect_installation(host, &records, &target).await
+        })
+        .await?;
+    op.observe(
+        &step,
+        &selected,
+        installation_event(
+            &selected,
+            class_name(found.class),
+            if repeat { "published" } else { "unpublished" },
+            readiness_of(None),
+            None,
+        ),
+    )
+    .await?;
+    let mut class = found.class;
+    require(
+        class != Class::Foreign && (!repeat || class == Class::Owned),
+        Failure::Ownership,
+    )?;
+    let observers: Vec<Observer> = servers
+        .iter()
+        .map(|m| {
+            Ok(Observer {
+                member: m.clone(),
+                records: published_records(context, owner, history, m)?,
+                access: host_membership::Access::Managed,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let started = |class: Class| matches!(class, Class::Started | Class::Owned);
+    source_view(
+        context,
+        op,
+        owner,
+        history,
+        members,
+        &selected,
+        started(class),
+    )
+    .await?;
+    membership_round(context, op, owner, &observers, &servers).await?;
+    let first = &members[0];
+    if matches!(class, Class::Absent | Class::Activating) {
+        let first_records = published_records(context, owner, history, first)?;
+        let (_, token) = op
+            .procedure(context, first, "read-agent-join", async |host| {
+                tokens::read_agent_join(host, &first_records).await
+            })
+            .await?;
+        let mut token = Some(token);
+        op.procedure(context, &selected, "supply-agent-join", async |host| {
+            let token = token.take().ok_or_else(|| {
+                crate::k3s::host::status::HostFailure::interrupted(
+                    crate::k3s::host::status::FailureClass::Credential,
+                )
+            })?;
+            tokens::supply_agent_join(host, &records, token).await
+        })
+        .await?;
+        op.procedure(context, &selected, "activate-agent", async |host| {
+            host_server::activate(host, &records, &target).await
+        })
+        .await?;
+        class = Class::Activated;
+    }
+    if class == Class::Activated {
+        source_view(context, op, owner, history, members, &selected, false).await?;
+        op.procedure(context, &selected, "start-agent", async |host| {
+            let budget = host
+                .deadline()
+                .saturating_duration_since(tokio::time::Instant::now());
+            host_server::start(host, &records, &target, budget).await
+        })
+        .await?;
+    }
+    let (view, _) = source_view(context, op, owner, history, members, &selected, true).await?;
+    let uid = view["members"][index]["uid"].clone();
+    require(uid.is_string(), Failure::Readiness)?;
+    let (step, data) = op
+        .procedure(context, &selected, "observe-agent", async |host| {
+            host_membership::observe_agent(host, &records).await
+        })
+        .await?;
+    let identity = json!({"cluster":owner["cluster"],"node_uid":uid,"data":data});
+    op.observe(
+        &step,
+        &selected,
+        installation_event(
+            &selected,
+            class_name(class),
+            if repeat { "published" } else { "unpublished" },
+            readiness_of(None),
+            Some(&identity),
+        ),
+    )
+    .await?;
+    if repeat {
+        require(
+            recorded_identity(history, &selected).as_ref() == Some(&identity),
+            Failure::Ownership,
+        )?;
+    }
+    let (last, _) = source_view(context, op, owner, history, members, &selected, true).await?;
+    require(last == view, Failure::Readiness)?;
+    let mut published_member = selected.clone();
+    published_member["node_uid"] = uid.clone();
+    if !repeat {
+        let published = host_records(context, owner, &published_member, Some(&identity));
+        let node = selected["member"]
+            .as_str()
+            .ok_or(Failure::Integrity)?
+            .to_owned();
+        let (step, _) = op
+            .procedure(context, &selected, "publish-agent", async |host| {
+                host_server::publish_identity(host, &records, &published, None, &node).await
+            })
+            .await?;
+        op.observe(
+            &step,
+            &published_member,
+            installation_event(
+                &published_member,
+                "owned",
+                "published",
+                readiness_of(None),
+                Some(&identity),
+            ),
+        )
+        .await?;
+        let next = owner_with_uid(owner, index, &uid)?;
+        let id = operation.clone();
+        op.local
+            .work(move |store| store.replace_owner(next, &id))
+            .await?;
+    }
+    if !gate_needed {
+        return Ok(None);
+    }
+    let (_, view) = source_view(context, op, owner, history, members, &selected, true).await?;
+    let servers = membership_round(context, op, owner, &observers, &servers).await?;
+    Ok(Some((view, servers)))
 }
 

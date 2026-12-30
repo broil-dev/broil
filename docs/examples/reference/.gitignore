@@ -1,0 +1,3 @@
+# Broil's records and this VM's keys, certificates and kubeconfig.
+state/
+local/

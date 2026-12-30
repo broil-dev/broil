@@ -1,15 +1,20 @@
 # Remotes
 
 Broil remote management runs against the inventory owned by the active
-environment. Set `BROIL_ENV` to a non-empty configured environment before any
-remote operation:
+environment. Run a remote command in a configured environment, either as one
+command or from that environment's shell:
 
 ```sh
-BROIL_ENV=prod broil remote list --all
+broil env prod broil remote list --all
+```
+
+```console
+$ broil env prod
+$ broil remote list --all
 ```
 
 There is no separate remote environment flag. When `--file <path>` selects a
-project, ambient `BROIL_ENV` still selects that project's remote inventory.
+project, the active environment still selects that project's remote inventory.
 
 ## Inventory
 
@@ -51,7 +56,11 @@ environments:
 ```
 
 Each environment owns its own machines. A project-level machine template can be
-reused by many environments, but it is not itself a target.
+reused by many environments, but it is not itself a target. An environment
+that inherits a machine unchanged through `$extends` shares that machine with
+the environment it extends: both declarations are one machine, and one
+`remote trust` in the declaring environment serves both. See
+[Share a machine and a target between environments](k3s.md#share-a-machine-and-a-target-between-environments).
 
 ## Selectors
 
@@ -59,9 +68,9 @@ Remote commands select declared machines by exact logical name, exact address,
 exact tag, or explicit `--all`:
 
 ```sh
-BROIL_ENV=prod broil remote check --machine app-1
-BROIL_ENV=prod broil remote stats --tag app
-BROIL_ENV=prod broil remote list --all
+broil env prod broil remote stats --machine app-1
+broil env prod broil remote stats --tag app
+broil env prod broil remote list --all
 ```
 
 Repeated machine selectors form a union. Repeated tags narrow the selected set.
@@ -74,22 +83,21 @@ selects exactly one machine.
 provisioning plan without contacting machines.
 
 ```sh
-BROIL_ENV=prod broil remote list --all --plan
+broil env prod broil remote list --all --plan
 ```
 
 `remote trust` enrolls or replaces host-key trust for selected machines or one
 jump host.
 
 ```sh
-BROIL_ENV=prod broil remote trust --machine app-1 --fingerprint SHA256:...
+broil env prod broil remote trust --machine app-1 --fingerprint SHA256:...
 ```
 
-`remote check` reports operational and security readiness. `remote stats`
-reports resource state.
+`remote stats` reports resource state. A project checks its own readiness
+with `remote exec` or `remote run`.
 
 ```sh
-BROIL_ENV=prod broil remote check --all --format json
-BROIL_ENV=prod broil remote stats --tag app
+broil env prod broil remote stats --all --format json
 ```
 
 `remote ssh` opens an interactive session. By default it delegates to system
@@ -97,27 +105,27 @@ OpenSSH with canonical public-key authentication. `--bootstrap` uses Broil's
 automation backend for an explicit bootstrap session.
 
 ```sh
-BROIL_ENV=prod broil remote ssh --machine app-1
+broil env prod broil remote ssh --machine app-1
 ```
 
 `remote exec` runs an argv command or one shell body:
 
 ```sh
-BROIL_ENV=prod broil remote exec --machine app-1 -- uname -a
-BROIL_ENV=prod broil remote exec --machine app-1 --shell -- 'printf "%s\n" "$HOSTNAME"'
+broil env prod broil remote exec --machine app-1 -- uname -a
+broil env prod broil remote exec --machine app-1 --shell -- 'printf "%s\n" "$HOSTNAME"'
 ```
 
 `remote run` runs a configured remote script:
 
 ```sh
-BROIL_ENV=prod broil remote run --tag app -- deploy --dry-run
+broil env prod broil remote run --tag app -- deploy --dry-run
 ```
 
 `copy-to` and `copy-from` transfer files or recursive directories over SFTP:
 
 ```sh
-BROIL_ENV=prod broil remote copy-to --machine app-1 -- ./dist/app /opt/app/bin/app
-BROIL_ENV=prod broil remote copy-from --machine app-1 -- /var/log/app ./logs
+broil env prod broil remote copy-to --machine app-1 -- ./dist/app /opt/app/bin/app
+broil env prod broil remote copy-from --machine app-1 -- /var/log/app ./logs
 ```
 
 Use `--recursive` for directories and `--overwrite` for existing destinations.
@@ -126,7 +134,7 @@ Uploads can set `--mode`; privileged uploads can also set `--owner`.
 `remote provision` runs configured provisioning profiles:
 
 ```sh
-BROIL_ENV=prod broil remote provision --machine app-1
+broil env prod broil remote provision --machine app-1
 ```
 
 Provisioning may enable SFTP so Broil can perform safe file transfer. A

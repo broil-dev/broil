@@ -14,7 +14,6 @@ pub struct Identity(pub(super) Zeroizing<[u8; 32]>);
 impl Drop for Identity {
     fn drop(&mut self) {
         self.0.zeroize();
-
     }
 }
 

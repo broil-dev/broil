@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Broil contributors
+# SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
 policy_command=${BROIL_EXAMPLE_SSHD_POLICY_COMMAND:-sshd -T}

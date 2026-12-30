@@ -63,39 +63,6 @@ pub fn decode(bytes: &[u8]) -> Result<Value, Refusal> {
     decode_record(bytes, encode).map_err(|r| Refusal::new("integrity", r.boundary, r.detail))
 }
 
-pub fn merge_kinds(existing: &Value, added: &Value) -> Value {
-    let (Some(existing), Some(added)) = (existing.as_array(), added.as_array()) else {
-        return Value::Null;
-    };
-    let mut union = std::collections::BTreeMap::new();
-    for entry in existing.iter().chain(added) {
-        if let Some((namespace, api_version, kind)) = entry_key(entry) {
-            union.insert(
-                (namespace.to_owned(), api_version.to_owned(), kind.to_owned()),
-                serde_json::json!({"api_version": api_version, "kind": kind, "namespace": namespace}),
-            );
-        }
-    }
-    if union.len() > KINDS {
-        return Value::Null;
-    }
-    Value::Array(union.into_values().collect())
-}
-
-pub fn completion(current: &str, before: &str, after: &str) -> Result<bool, Refusal> {
-    if current == before {
-        Ok(true)
-    } else if current == after {
-        Ok(false)
-    } else {
-        Err(Refusal::new(
-            "integrity",
-            "history",
-            "the history checkpoint is neither the prune's predecessor nor its successor",
-        ))
-    }
-}
-
 fn integrity(detail: String) -> Refusal {
     Refusal::new("integrity", "history", detail)
 }

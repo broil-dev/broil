@@ -1193,10 +1193,14 @@ struct ResolvedMachine {
     provision_profiles: Vec<String>,
 }
 
-pub(crate) fn validate_references_and_routes(config: &BroilConfig) -> Result<(), ConfigError> {
+pub(crate) fn validate_references_and_routes(
+    config: &BroilConfig,
+    candidates: &BTreeMap<(String, String), String>,
+) -> Result<BTreeMap<(String, String), String>, ConfigError> {
     let root = definitions(&config.remote.definitions, None);
     validate_definitions(&config.remote.definitions, &root, "remote")?;
 
+    let mut shared = BTreeMap::new();
     let mut routes: BTreeMap<(String, u16, String, u16), String> = BTreeMap::new();
     for (environment_name, environment) in &config.environments {
         let env_path = format!("environments.{environment_name}.remote");
@@ -1210,21 +1214,30 @@ pub(crate) fn validate_references_and_routes(config: &BroilConfig) -> Result<(),
             let machine_path = format!("{env_path}.machines.{machine_name}");
             let resolved = resolve_machine(config, environment_name, machine_name, machine)?;
             validate_machine(&effective, &resolved, &machine_path)?;
-            let (jump_address, jump_port) = if resolved.via == "direct" {
-                ("\0direct".to_string(), 0)
-            } else {
-                let jump = effective
-                    .jump_hosts
-                    .get(&resolved.via)
-                    .ok_or_else(|| reference(&format!("{machine_path}.via"), &resolved.via))?;
-                (normalize_address(&jump.address), jump.port)
-            };
-            let route = (
-                normalize_address(&resolved.address),
-                resolved.port,
-                jump_address,
-                jump_port,
-            );
+            let route = route_tuple(&effective, &resolved, &machine_path)?;
+            let key = (environment_name.clone(), machine_name.clone());
+            if let Some(origin) = candidates.get(&key) {
+                let origin_environment = &config.environments[origin];
+                let origin_effective = definitions(
+                    &config.remote.definitions,
+                    Some(&origin_environment.remote.definitions),
+                );
+                let origin_resolved = resolve_machine(
+                    config,
+                    origin,
+                    machine_name,
+                    &origin_environment.remote.machines[machine_name],
+                )?;
+                let origin_route = route_tuple(
+                    &origin_effective,
+                    &origin_resolved,
+                    &format!("environments.{origin}.remote.machines.{machine_name}"),
+                )?;
+                if origin_route == route {
+                    shared.insert(key, origin.clone());
+                    continue;
+                }
+            }
             let current = format!("{environment_name}.{machine_name}");
             if let Some(first) = routes.insert(route, current.clone()) {
                 return Err(schema(SchemaError::DuplicateRemoteRoute {
@@ -1234,7 +1247,29 @@ pub(crate) fn validate_references_and_routes(config: &BroilConfig) -> Result<(),
             }
         }
     }
-    Ok(())
+    Ok(shared)
+}
+
+fn route_tuple(
+    effective: &EffectiveDefinitions,
+    resolved: &ResolvedMachine,
+    machine_path: &str,
+) -> Result<(String, u16, String, u16), ConfigError> {
+    let (jump_address, jump_port) = if resolved.via == "direct" {
+        ("\0direct".to_string(), 0)
+    } else {
+        let jump = effective
+            .jump_hosts
+            .get(&resolved.via)
+            .ok_or_else(|| reference(&format!("{machine_path}.via"), &resolved.via))?;
+        (normalize_address(&jump.address), jump.port)
+    };
+    Ok((
+        normalize_address(&resolved.address),
+        resolved.port,
+        jump_address,
+        jump_port,
+    ))
 }
 
 fn definitions(

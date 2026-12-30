@@ -27,7 +27,6 @@ impl Drop for Scratch {
         self.memory.as_mut_slice().zeroize();
         self.block.zeroize();
         self.temp.zeroize();
-
     }
 }
 

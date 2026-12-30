@@ -1,7 +1,7 @@
 // Copyright 2026 Broil contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{Refusal, labeled};
+use super::Refusal;
 use serde_json::Value;
 
 pub const RECORD_LIMIT: usize = 262_144;
@@ -146,23 +146,6 @@ pub fn check(record: &Value) -> Result<(), Refusal> {
     Ok(())
 }
 
-pub fn encode(record: &Value) -> Result<Vec<u8>, Refusal> {
-    check(record)?;
-    let mut bytes = serde_json::to_vec(record).expect("JSON values encode");
-    bytes.push(b'\n');
-    if bytes.len() > RECORD_LIMIT {
-        return Err(Refusal::new(
-            "bound",
-            "size",
-            format!(
-                "the release record is {} bytes; the limit is {RECORD_LIMIT}",
-                bytes.len()
-            ),
-        ));
-    }
-    Ok(bytes)
-}
-
 pub fn decode(bytes: &[u8]) -> Result<Value, Refusal> {
     if bytes.len() > RECORD_LIMIT {
         return Err(invalid("over 262144 bytes"));
@@ -176,18 +159,4 @@ pub fn decode(bytes: &[u8]) -> Result<Value, Refusal> {
     }
     check(&record)?;
     Ok(record)
-}
-
-pub fn content_sha256(record: &Value) -> String {
-    let mut content = record.clone();
-    if let Some(fields) = content.as_object_mut() {
-        for key in ["release", "created_ms", "content_sha256"] {
-            fields.remove(key);
-        }
-    }
-    labeled("broil-k3s-release-content-v1", &content)
-}
-
-pub fn release_sha256(record: &Value) -> String {
-    labeled("broil-k3s-release-v1", record)
 }

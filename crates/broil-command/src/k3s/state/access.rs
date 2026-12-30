@@ -1,10 +1,7 @@
 // Copyright 2026 Broil contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{
-    Failure, Result, canonical, converge, hash, issuer, network, require, rpc, schema, session,
-    views,
-};
+use super::{Failure, Result, controller, converge, require, session};
 use crate::images::infrastructure_io::{self as supervise, Active, Clock, Permit};
 use broil_config::LoadedProject;
 use broil_core::secret::path_safety::effective_uid;
@@ -14,7 +11,6 @@ use serde_json::{Value, json};
 use std::{
     fs::File,
     io::Write,
-    ops::Range,
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     sync::{
@@ -27,128 +23,43 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 pub(in crate::k3s) fn supported(verb: &str) -> bool {
-    matches!(
-        verb,
-        "credentials inspect"
-            | "credentials reconcile"
-            | "access check"
-            | "access export"
-            | "registry reconcile"
-    )
+    matches!(verb, "access check" | "access export")
 }
 
-pub(in crate::k3s) fn preflight(
-    selected: &broil_config::k3s::select::SelectedTarget<'_>,
-    verb: &str,
-    consumer: Option<&str>,
-) -> std::result::Result<(), crate::k3s::commands::Refusal> {
-    let target = selected.declaration;
-    let credentials = verb.starts_with("credentials");
-    require(
-        !credentials
-            || consumer.is_some_and(|c| {
-                matches!(
-                    c,
-                    "admin" | "infrastructure-tls" | "registry-auth" | "node-pull"
-                )
-            }),
-        Failure::Capability,
-    )?;
-    if consumer == Some("infrastructure-tls") {
-        views::preflight(target, "diagnose", Some("certificates"))?;
-    }
-    if verb.starts_with("registry") || matches!(consumer, Some("registry-auth" | "node-pull")) {
-        if verb.starts_with("registry") || consumer == Some("registry-auth") {
-            require(target.registry.is_some(), Failure::Configuration)?;
-        }
-        if target.registry.is_some()
-            && (consumer != Some("node-pull")
-                || target
-                    .node_registries
-                    .iter()
-                    .any(|r| managed_entry(selected, &r.registry)))
-        {
-            views::preflight(target, "registry inspect", None)?;
-        }
-    }
-    if matches!(verb, "credentials reconcile" | "credentials-reconcile")
-        && consumer == Some("node-pull")
-    {
+async fn owned_records(
+    context: &controller::Context<'_>,
+) -> super::ExecutionResult<(Option<Value>, Vec<super::Snapshot>)> {
+    let (owner, mut records) = converge::records(context).await?;
+    records.sort_by(converge::record_order);
+    if let Some(owner) = &owner {
         require(
-            target.node_registries.iter().all(|entry| {
-                target.registry.as_ref().is_some_and(|r| {
-                    managed_entry(selected, &entry.registry)
-                        && r.authentication
-                            .principals
-                            .get(&entry.username)
-                            .is_some_and(|p| {
-                                p.purpose == broil_core::k3s::PrincipalPurpose::NodePull
-                            })
-                })
-            }),
-            Failure::Capability,
+            owner["scope"] == context.scope && owner["fingerprints"] == context.owner_fingerprints,
+            Failure::Ownership,
+        )?;
+        let members = owner["members"].as_array().ok_or(Failure::Integrity)?;
+        require(
+            members.len() == context.selected.declaration.members.len()
+                && members
+                    .iter()
+                    .zip(&context.selected.declaration.members)
+                    .all(|(m, d)| {
+                        m["machine"] == d.machine
+                            && m["member"] == d.name
+                            && m["role"]
+                                == if d.role == broil_core::k3s::Role::Server {
+                                    "server"
+                                } else {
+                                    "agent"
+                                }
+                    }),
+            Failure::Ownership,
         )?;
     }
-    Ok(())
-}
-
-pub(super) fn managed_entry(
-    selected: &broil_config::k3s::select::SelectedTarget<'_>,
-    catalog: &str,
-) -> bool {
-    let origin = selected
-        .declaration
-        .registry
-        .as_ref()
-        .and_then(|r| selected.registries.get(&r.endpoint))
-        .map(|r| r.declaration.endpoint.origin());
-    selected
-        .registries
-        .get(catalog)
-        .is_some_and(|r| origin.as_ref() == Some(&r.declaration.endpoint.origin()))
-}
-
-fn references(context: &rpc::Context<'_>, consumer: &str) -> Vec<Value> {
-    let mut rows = Vec::new();
-    let mut add = |purpose: &str,
-                   subject: Option<&str>,
-                   registry: Option<&str>,
-                   r: &broil_core::images::SecretReference| {
-        rows.push(json!({"purpose":purpose,"subject":subject,"registry":registry,"set":r.set,"key":r.key}))
-    };
-    let t = context.selected.declaration;
-    if consumer == "infrastructure-tls" {
-        for (name, issuer) in &t.infrastructure.issuers {
-            if let broil_core::k3s::Issuer::PrivateCa { certificate, key } = issuer {
-                add("issuer-certificate", Some(name), None, certificate);
-                add("issuer-key", Some(name), None, key);
-            }
-        }
-    } else if consumer == "registry-auth" {
-        if let Some(r) = &t.registry {
-            if let Some(key) = &r.authentication.signing_key {
-                add("registry-signing", None, Some(&r.endpoint), key);
-            }
-            for (name, p) in &r.authentication.principals {
-                add(
-                    "registry-principal",
-                    Some(name),
-                    Some(&r.endpoint),
-                    &p.password,
-                );
-            }
-        }
-    } else if consumer == "node-pull" {
-        for r in &t.node_registries {
-            add("node-pull", None, Some(&r.registry), &r.password);
-        }
-    }
-    rows
+    Ok((owner, records))
 }
 
 pub(in crate::k3s) struct Prepared<'a> {
-    context: rpc::Context<'a>,
-    consumer: Option<String>,
+    context: controller::Context<'a>,
     verb: String,
     output: Option<PathBuf>,
 }
@@ -162,54 +73,11 @@ impl<'a> Prepared<'a> {
         consumer: Option<&str>,
         output: Option<&str>,
     ) -> std::result::Result<Self, crate::k3s::commands::Refusal> {
-        let context = rpc::Context::new(project, issuer::duplicate(policy)?, target)?;
-        preflight(&context.selected, verb, consumer)?;
-        if verb.starts_with("registry") {
-            converge::registry_gates(&context)?;
-        }
-        if consumer == Some("infrastructure-tls")
-            && matches!(verb, "credentials reconcile" | "credentials-reconcile")
-        {
-            let profile: Value =
-                serde_json::from_slice(crate::k3s::PROFILE).map_err(|_| Failure::Configuration)?;
-            super::cert_manager::version(
-                &profile,
-                &context
-                    .selected
-                    .declaration
-                    .infrastructure
-                    .cert_manager_version,
-            )?;
-            for certificate in context
-                .selected
-                .declaration
-                .infrastructure
-                .certificates
-                .values()
-            {
-                let (duration, renew) = super::certificate::lifetime(certificate);
-                super::certificate::duration_gate(duration, renew)?;
-            }
-            super::cert_manager::reference_fit(&context)?;
-        }
-        if consumer == Some("registry-auth")
-            || consumer == Some("node-pull")
-                && context
-                    .selected
-                    .declaration
-                    .node_registries
-                    .iter()
-                    .any(|r| managed_entry(&context.selected, &r.registry))
-        {
-            if let Some(registry) = &context.selected.declaration.registry {
-                super::registry_auth::gates(
-                    Some(registry),
-                    &context.selected.declaration.infrastructure,
-                )?;
-                super::registry_auth::bounds(registry)?;
-                super::registry_token::fit(&context)?;
-            }
-        }
+        require(
+            supported(verb) && consumer.is_none_or(|c| c == "admin"),
+            Failure::Capability,
+        )?;
+        let context = controller::Context::new(project, super::duplicate(policy)?, target)?;
         let output = output
             .map(|s| {
                 let raw = Path::new(s);
@@ -253,195 +121,103 @@ impl<'a> Prepared<'a> {
         )?;
         Ok(Self {
             context,
-            consumer: consumer.map(str::to_owned),
             verb: verb.into(),
             output,
         })
     }
-    pub(in crate::k3s) fn plan(&self) -> Result<Value> {
-        let mut plan =
-            converge::selected_plan(&self.context, &self.verb, self.consumer.as_deref())?;
-        let consumer = self.consumer.as_deref().unwrap_or("registry-auth");
-        plan["prerequisites"]["references"] = json!(
-            references(&self.context, consumer)
-                .iter()
-                .map(|r| json!({"set":r["set"],"key":r["key"]}))
-                .collect::<Vec<_>>()
-        );
-        let target = self.context.selected.declaration;
-        let mut files = Vec::new();
-        if consumer == "registry-auth" {
-            if let Some(path) = target
-                .registry
-                .as_ref()
-                .and_then(|r| r.authentication.signing_certificate.as_ref())
-            {
-                files.push(self.context.project.broil_root.join(path));
-            }
-        }
-        if consumer == "node-pull" {
-            for entry in &target.node_registries {
-                if let Some(path) = &self.context.selected.registries[&entry.registry].ca {
-                    files.push(path.clone());
-                }
-            }
-        }
-        if self.verb == "registry-reconcile" {
-            if let Some(path) = target
-                .registry
-                .as_ref()
-                .and_then(|r| self.context.selected.registries.get(&r.endpoint))
-                .and_then(|r| r.ca.clone())
-            {
-                files.push(path);
-            }
-        }
-        plan["prerequisites"]["files"] = json!(files);
-        Ok(plan)
-    }
-    pub(in crate::k3s) fn workflow(&self) -> Result<Value> {
-        converge::workflow(
-            &self.context,
-            "credentials-reconcile",
-            self.consumer.as_deref(),
-        )
-    }
+
     pub(in crate::k3s) async fn run(
         self,
         plan: Option<Value>,
         stop: CancellationToken,
     ) -> super::ExecutionResult<(Value, bool)> {
-        if let Some(plan) = plan {
-            return converge::selected_observe(&self.context, plan).await;
-        }
+        require(plan.is_none(), Failure::Integrity)?;
         let context = &self.context;
-        let consumer = self
-            .consumer
-            .as_deref()
-            .unwrap_or(if self.verb.starts_with("access") {
-                "admin"
-            } else {
-                "registry-auth"
-            });
-        let mut execution = Value::Null;
-        let mut exec_complete = true;
-        if self.verb == "registry reconcile"
-            || self.verb == "credentials reconcile" && consumer != "admin"
-        {
-            let action = self.verb.replace(' ', "-");
-            (execution, exec_complete) =
-                converge::selected_run(context, &action, self.consumer.as_deref(), stop.clone())
-                    .await?;
-        }
         let mut observations = Vec::new();
         let mut failure = None;
         let mut cleanup = false;
-        let mut unknown = execution["completion_unknown"] == true;
+        let mut unknown = false;
         let mut export = Value::Null;
         let mut recovery = Value::Null;
         let mut missing_cluster = false;
-        if consumer == "admin" {
-            let mut destination = self
-                .output
-                .clone()
-                .map(|path| Destination::new(path, context))
-                .transpose()?;
-            if let Some(d) = &mut destination {
-                if let Err(f) = d.run(context, FileAction::Open, None).await {
-                    failure = Some(f);
-                }
+        let mut destination = self
+            .output
+            .clone()
+            .map(|path| Destination::new(path, context))
+            .transpose()?;
+        let owned = owned_records(context).await;
+        let uncreated = matches!(&owned, Ok((owner, _))
+            if owner.as_ref().is_none_or(|owner| owner["cluster"].is_null()));
+        if let Some(d) = destination.as_mut().filter(|_| !uncreated) {
+            if let Err(f) = d.run(context, FileAction::Open, None).await {
+                failure = Some(f);
             }
-            if failure.is_none() {
-                let read = administrator(context, destination.is_some()).await;
-                failure = read.failure;
-                missing_cluster = read.missing_cluster;
-                if missing_cluster {
-                    recovery = json!({"choice":"create","operation":null,"subject":null,"reason":"readiness"});
+        }
+        if failure.is_none() {
+            let read = administrator(context, owned, destination.is_some()).await;
+            failure = read.failure;
+            missing_cluster = read.missing_cluster;
+            if missing_cluster {
+                let deleting =
+                    super::deletion::marker(&context.project.broil_root, &context.scope)?.is_some();
+                recovery = json!({"choice":if deleting {"recreate"} else {"create"},
+                    "operation":null,"subject":null,"reason":"readiness"});
+            }
+            cleanup = read.unclean;
+            if read.busy.is_some() {
+                if let Some(d) = destination.as_mut().filter(|d| d.work.is_some()) {
+                    d.run(context, FileAction::Close, None).await?;
                 }
-                cleanup = read.row["cleanup_unknown"] == true;
-                unknown |= read.completion_unknown
-                    || cleanup
-                    || read.failure == Some(Failure::Transport)
-                        && read.row["transport"]["dispatch"] == "possible";
-                observations.push(read.row);
-                if let Some(d) = &mut destination {
-                    if failure.is_none() {
-                        if let Err(f) = d.run(context, FileAction::Publish, read.material).await {
-                            failure = Some(f);
-                        }
+                return Err(super::ExecutionFailure {
+                    failure: Failure::Busy,
+                    snapshot: None,
+                    detail: Some("writer"),
+                    subject: None,
+                });
+            }
+            unknown |= cleanup
+                || read.failure == Some(Failure::Transport)
+                    && read.row["transport"]["dispatch"] == "possible";
+            observations.push(read.row);
+            if let Some(d) = &mut destination {
+                if failure.is_none() {
+                    if let Err(f) = d.run(context, FileAction::Publish, read.material).await {
+                        failure = Some(f);
                     }
                 }
             }
-            if let Some(d) = &mut destination {
-                if d.work.is_some() {
-                    if let Err(f) = d.run(context, FileAction::Close, None).await {
-                        failure.get_or_insert(f);
-                        cleanup = true;
-                    }
-                } else {
+        }
+        if let Some(d) = &mut destination {
+            if d.work.is_some() {
+                if let Err(f) = d.run(context, FileAction::Close, None).await {
+                    failure.get_or_insert(f);
                     cleanup = true;
                 }
-                if let Err(f) = context.check() {
-                    failure.get_or_insert(f);
-                }
-                cleanup |= d.residue.load(Ordering::Acquire);
-                unknown |=
-                    d.unknown || failure.is_some() && d.publication.load(Ordering::Acquire) != 0;
-                export = d.report(failure.is_none() && !cleanup);
-                if failure.is_some() && (!missing_cluster || cleanup || unknown) {
-                    recovery = json!({"choice":"operator-recovery","operation":null,"subject":d.path,"reason":failure.map(Failure::name)});
-                }
+            } else {
+                cleanup = true;
             }
-        } else if exec_complete && stop.is_cancelled() {
+            if let Err(f) = context.check() {
+                failure.get_or_insert(f);
+            }
+            cleanup |= d.residue.load(Ordering::Acquire);
+            unknown |= d.unknown || failure.is_some() && d.publication.load(Ordering::Acquire) != 0;
+            export = d.report(failure.is_none() && !cleanup);
+            if failure.is_some() && (!missing_cluster || cleanup || unknown) {
+                recovery = json!({"choice":"operator-recovery","operation":null,"subject":d.path,"reason":failure.map(Failure::name)});
+            }
+        }
+        if failure.is_none() && stop.is_cancelled() {
             failure = Some(Failure::Cancelled);
-        } else if exec_complete {
-            let reader = rpc::Context::new(
-                context.project,
-                issuer::duplicate(&context.policy)?,
-                context.scope["target"].as_str().ok_or(Failure::Integrity)?,
-            )?;
-            match views::credentials(reader, consumer).await {
-                Ok((view, complete)) => {
-                    observations = view["observations"]
-                        .as_array()
-                        .cloned()
-                        .ok_or(Failure::Integrity)?;
-                    if !complete {
-                        failure = Some(failure_name(view["failure"].as_str()));
-                    }
-                    cleanup = view["cleanup_unknown"] == true;
-                    unknown |= view["completion_unknown"] == true;
-                    recovery = json!({"choice":view["recovery"]["choice"],"operation":null,"subject":null,"reason":view["failure"]});
-                }
-                Err(e) => {
-                    failure = Some(e.failure);
-                    cleanup = e.cleanup_unknown;
-                    unknown |= e.completion_unknown;
-                }
-            }
         }
-        let access = access_evidence(&observations, consumer);
-        if !exec_complete {
-            failure = Some(failure_name(execution["failure"].as_str()));
-        }
-        if self.verb != "credentials inspect"
-            && access.iter().any(|a| a["state"] != "verified")
-            && failure.is_none()
-        {
+        let access = access_evidence(&observations, "admin");
+        if access.iter().any(|a| a["state"] != "verified") && failure.is_none() {
             failure = Some(Failure::Readiness);
         }
-        let complete = failure.is_none() && !cleanup && exec_complete;
+        let complete = failure.is_none() && !cleanup;
         let failed = failure.map(Failure::name);
-        if !execution.is_null() {
-            cleanup |= execution["cleanup_unknown"] == true;
-            if !exec_complete {
-                recovery = execution["recovery"].clone();
-                recovery["reason"] = json!(failed);
-            }
-        }
         if complete {
             recovery = json!({"choice":"none","operation":null,"subject":null,"reason":null});
-        } else if recovery.is_null() || recovery["choice"] == "none" {
+        } else if recovery.is_null() {
             recovery = json!({"choice":"operator-recovery","operation":null,"subject":null,"reason":failed});
         }
         let members: Vec<Value> = context
@@ -449,308 +225,134 @@ impl<'a> Prepared<'a> {
             .declaration
             .members
             .iter()
-            .map(|m| {
-                json!({"machine":m.machine,"member":m.name,
-            "role":if m.role==broil_core::k3s::Role::Server {"server"}else{"agent"}})
-            })
+            .filter(|m| m.role == broil_core::k3s::Role::Server)
+            .take(1)
+            .map(|m| json!({"machine":m.machine,"member":m.name,"role":"server"}))
             .collect();
         Ok((
             json!({"format_version":1,"scope":context.scope,"view":self.verb.replace(' ',"-"),
-            "consumer":if self.verb=="registry reconcile" {None}else{Some(consumer)},"references":references(context,consumer),
-            "members_requested":members,"observations":observations,"access":access,"execution":execution,"export":export,
+            "consumer":"admin","references":[],
+            "members_requested":members,"observations":observations,"access":access,"execution":null,"export":export,
             "outcome":if complete {"complete"}else if failure==Some(Failure::Cancelled){"cancelled"}
-                else if missing_cluster && recovery["choice"]=="create" {"refused"}else{"incomplete"},
-            "failure":failed,"completion_unknown":unknown,"cleanup_unknown":cleanup,"recovery":recovery}),
+                else if missing_cluster && matches!(recovery["choice"].as_str(), Some("create" | "recreate")) {"refused"}else{"incomplete"},
+            "failure":failed,"truncated":false,"recovery":recovery}),
             complete,
         ))
     }
 }
 
-fn failure_name(name: Option<&str>) -> Failure {
-    [
-        Failure::Configuration,
-        Failure::Capability,
-        Failure::Credential,
-        Failure::Authentication,
-        Failure::Trust,
-        Failure::Ownership,
-        Failure::Integrity,
-        Failure::Storage,
-        Failure::Transport,
-        Failure::Readiness,
-        Failure::Timeout,
-        Failure::Cancelled,
-        Failure::Bound,
-        Failure::UnsupportedVersion,
-        Failure::Busy,
-    ]
-    .into_iter()
-    .find(|f| Some(f.name()) == name)
-    .unwrap_or(Failure::Readiness)
-}
-
-fn access_evidence(rows: &[Value], _consumer: &str) -> Vec<Value> {
-    let token = rows.iter().position(|r| r["kind"] == "registry-token");
-    rows.iter().enumerate().map(|(index,row)| {
-        let mut evidence=vec![index];
-        let ready=row["failure"].is_null() && row["cleanup_unknown"]!=true && match row["kind"].as_str() {
-            Some("admin")=>!row["facts"].is_null(),
-            Some("issuer")=>row["facts"]["issuer"]["ready"]["state"]=="ready",
-            Some("certificate")=>row["readiness"]["services"]=="ready",
-            Some("registry-signing"|"registry-principals"|"node-registries")=>{
-                let native=if row["kind"]=="node-registries" {
-                    let principals:Vec<_>=rows.iter().enumerate().filter(|(_,r)|r["kind"]=="registry-principals").collect();
-                    evidence.extend(principals.iter().map(|(i,_)|*i));
-                    row["facts"]["configured"]==true && !principals.is_empty() && principals.iter().all(|(_,r)|
-                        r["failure"].is_null() && r["cleanup_unknown"]!=true && r["facts"]["signing"]["state"]=="active")
-                }
-                    else {row["facts"]["signing"]["state"]=="active"};
-                native && token.is_some_and(|i| {evidence.push(i);rows[i]["failure"].is_null() &&
-                    rows[i]["cleanup_unknown"]!=true && rows[i]["readiness"]["services"]=="ready"})
-            }
-            Some("registry-token")=>row["readiness"]["services"]=="ready",
-            _=>false,
-        };
-        json!({"subject":row["subject"],"member":row["member"],"state":if ready {"verified"}else{"unknown"},"evidence":evidence})
-    }).collect()
-}
-
-fn frame(
-    raw: &[u8],
-    header: &[u8],
-    export: bool,
-) -> Result<std::result::Result<Range<usize>, Failure>> {
-    let word = |offset: usize| -> Result<usize> {
-        Ok(u32::from_be_bytes(
-            raw.get(offset..offset + 4)
-                .ok_or(Failure::Integrity)?
-                .try_into()
-                .map_err(|_| Failure::Integrity)?,
-        ) as usize)
-    };
-    require(
-        raw.len() <= 65536 && raw.starts_with(b"BK3SACC1\n"),
-        Failure::Integrity,
-    )?;
-    let echo = word(9)?;
-    require(
-        echo == header.len() && raw.get(13..13 + echo) == Some(header),
-        Failure::Integrity,
-    )?;
-    let code = *raw.get(13 + echo).ok_or(Failure::Integrity)?;
-    let kind = *raw.get(14 + echo).ok_or(Failure::Integrity)?;
-    let len = word(15 + echo)?;
-    let start = 19 + echo;
-    require(raw.len() == start + len, Failure::Integrity)?;
-    let codes = [
-        Failure::Readiness,
-        Failure::Ownership,
-        Failure::Credential,
-        Failure::Bound,
-        Failure::Integrity,
-        Failure::Timeout,
-        Failure::Cancelled,
-        Failure::Busy,
-        Failure::UnsupportedVersion,
-        Failure::Storage,
-    ];
-    if code != 0 {
-        require(kind == 0 && len == 0, Failure::Integrity)?;
-        return Ok(Err(*codes
-            .get(usize::from(code) - 1)
-            .ok_or(Failure::Integrity)?));
-    }
-    require(
-        if export {
-            kind == 1 && len > 0
-        } else {
-            kind == 0 && len == 0
-        },
-        Failure::Integrity,
-    )?;
-    Ok(Ok(start..raw.len()))
-}
-
-pub(super) async fn published(
-    context: &rpc::Context<'_>,
-    owner: &Value,
-    server: &Value,
-    operation: &str,
-    attempt: &str,
-    cleanup: &mut bool,
-) -> Result<Option<Failure>> {
-    context.check()?;
-    let recipe = json!({"scope":context.scope,"owner":owner["owner"],"operation":operation,
-        "cluster":owner["cluster"],"member":server,"first_server":server,
-        "version":context.selected.declaration.version,"profile_sha256":context.fingerprints["profile_sha256"],
-        "api_endpoint":context.selected.declaration.api.endpoint.supplied});
-    let projection = json!({"scope":context.scope,"mode":"check","owner":owner["owner"],
-        "cluster":owner["cluster"],"member":server,"source_operation":operation,
-        "source_attempt":attempt,"recipe_sha256":hash("broil-k3s-node-access-recipe-v1", &recipe)?});
-    let binding = json!({"scope":context.scope,"owner":owner["owner"],"operation":operation,
-        "attempt":attempt,"step":1,"dispatch":session::fresh()?,"recipient":server,"receiver_generation":0,
-        "request_sha256":hash("broil-infra-access-v1", &projection)?,
-        "participants_sha256":owner["participants_sha256"],"fingerprints":owner["fingerprints"]});
-    schema::validate(&canonical(&binding)?, "Binding", 4096)?;
-    schema::validate(&canonical(&recipe)?, "NodeAccessRecipe", 32768)?;
-    let deadline = context
-        .clock
-        .deadline()
-        .min(Instant::now() + Duration::from_secs(context.selected.step_timeout.seconds.min(30)));
-    let machine = server["machine"].as_str().ok_or(Failure::Integrity)?;
-    let connection = match context
-        .connect_body(machine, deadline, None, crate::k3s::NODE)
-        .await
-    {
-        Ok(c) => c,
-        Err(o) => {
-            *cleanup |= network::unclean(&rpc::transport(&o));
-            return Err(Failure::Transport);
-        }
-    };
-    let prepared = (|| {
-        require(
-            context.member(machine, &connection, server["node_uid"].clone())? == *server,
-            Failure::Trust,
-        )?;
-        let header = json!({"protocol":"broil-k3s-node","version":1,"action":"access",
-            "request_id":session::fresh()?,"binding":binding,
-            "remaining_ms":connection.deadline().saturating_duration_since(Instant::now()).as_millis().min(30000) as u64,
-            "recipe":recipe,"mode":"check"});
-        let header = canonical(&header)?;
-        schema::validate(&header, "NodeAccessHeader", 32751)?;
-        Ok(header)
-    })();
-    let header = match prepared {
-        Ok(h) => h,
-        Err(f) => {
-            *cleanup |= network::unclean(&rpc::transport(&connection.close().await));
-            return Err(f);
-        }
-    };
-    let output = connection
-        .run_lifecycle(header.clone(), false)
-        .await
-        .map_err(|_| Failure::Transport)?;
-    let o = &output.observation;
-    *cleanup |= network::unclean(&rpc::transport(o));
-    require(
-        o.failure.is_none()
-            && o.remote_status == Some(0)
-            && o.remote_signal.is_none()
-            && !o.unresolved_input
-            && !o.possible_staging_residue
-            && output.stderr.bytes().is_empty(),
-        Failure::Transport,
-    )?;
-    match frame(output.stdout.bytes(), &header, false)? {
-        Ok(_) => Ok(None),
-        Err(
-            failure @ (Failure::Busy
-            | Failure::Timeout
-            | Failure::Cancelled
-            | Failure::Bound
-            | Failure::UnsupportedVersion),
-        ) => Err(failure),
-        Err(failure) => Ok(Some(failure)),
-    }
+fn access_evidence(rows: &[Value], consumer: &str) -> Vec<Value> {
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let ready =
+                row["failure"].is_null() && row["kind"] == consumer && !row["facts"].is_null();
+            json!({"subject":row["subject"],"member":row["member"],
+                "state":if ready {"verified"} else {"unknown"},"evidence":[index]})
+        })
+        .collect()
 }
 
 struct AccessRead {
     row: Value,
     material: Option<Zeroizing<Vec<u8>>>,
     failure: Option<Failure>,
-    completion_unknown: bool,
+    unclean: bool,
     missing_cluster: bool,
+    busy: Option<String>,
 }
 
-async fn administrator(context: &rpc::Context<'_>, export: bool) -> AccessRead {
+async fn administrator(
+    context: &controller::Context<'_>,
+    owned: super::ExecutionResult<(Option<Value>, Vec<super::Snapshot>)>,
+    export: bool,
+) -> AccessRead {
+    use crate::k3s::host::procedures::access as host_access;
     let mut row = json!({"kind":"admin","subject":null,"member":null,"source":"live","observed_ms":null,
         "operation":null,"facts":null,"readiness":null,
-        "failure":null,"transport":null,"cleanup_unknown":false});
-    let mut completion_unknown = false;
+        "failure":null,"transport":null});
     let mut missing_cluster = false;
+    let mut busy = None;
     let read: Result<Option<Zeroizing<Vec<u8>>>> = async {
         context.check()?;
-        let (owner, records) = match views::owned_records(context).await {
-            Ok(records)=>records,
-            Err(e)=>{completion_unknown=e.completion_unknown;row["cleanup_unknown"]=json!(e.cleanup_unknown);return Err(e.failure);}
-        };
+        let (owner, history) = owned.map_err(|e| e.failure)?;
         let owner = match owner {
-            Some(owner) if !owner["cluster"].is_null() => owner,
-            _ => { missing_cluster = true; return Err(Failure::Readiness); }
+            Some(owner)
+                if !owner["cluster"].is_null() && owner["members"][0]["node_uid"].is_string() =>
+            {
+                owner
+            }
+            _ => {
+                missing_cluster = true;
+                return Err(Failure::Readiness);
+            }
         };
-        let source = records.first().ok_or(Failure::Readiness)?;
-        let attempt = &source.attempts.last().ok_or(Failure::Integrity)?["attempt"];
-        let member = &owner["members"][0];
-        let step = source.steps.iter().filter(|s|s["attempt"] == *attempt).filter_map(|s|s["step"].as_u64())
-            .max().unwrap_or(0).checked_add(1).filter(|s| *s<=u32::MAX as u64).ok_or(Failure::Bound)?;
-        require(source.request["owner"] == owner["owner"] && source.request["members"].as_array().is_some_and(|ms|
-            ms.iter().any(|m| views::read_member(m, member))), Failure::Ownership)?;
-        let mode = if export { "export" } else { "check" };
-        let recipe = json!({"scope":context.scope,"owner":owner["owner"],"operation":source.request["operation"],
-            "cluster":owner["cluster"],"member":member,"first_server":member,
-            "version":context.selected.declaration.version,"profile_sha256":context.fingerprints["profile_sha256"],
-            "api_endpoint":context.selected.declaration.api.endpoint.supplied});
-        let projection = json!({"scope":context.scope,"mode":mode,"owner":owner["owner"],"cluster":owner["cluster"],
-            "member":member,"source_operation":source.request["operation"],"source_attempt":attempt,
-            "recipe_sha256":hash("broil-k3s-node-access-recipe-v1", &recipe)?});
-        let binding = json!({"scope":context.scope,"owner":owner["owner"],"operation":source.request["operation"],
-            "attempt":attempt,"step":step,"dispatch":session::fresh()?,"recipient":member,"receiver_generation":0,
-            "request_sha256":hash("broil-infra-access-v1", &projection)?,
-            "participants_sha256":source.request["participants_sha256"],"fingerprints":context.fingerprints});
-        schema::validate(&canonical(&binding)?, "Binding", 4096)?;
-        schema::validate(&canonical(&recipe)?, "NodeAccessRecipe", 32768)?;
-        let deadline = context.clock.deadline().min(Instant::now()+Duration::from_secs(context.selected.step_timeout.seconds.min(30)));
-        let machine = member["machine"].as_str().ok_or(Failure::Integrity)?;
-        let connection = match context.connect_body(machine, deadline, None, crate::k3s::NODE).await {
-            Ok(c) => c,
-            Err(o) => { row["transport"] = rpc::transport(&o); return Err(Failure::Transport); }
+        let member = owner["members"][0].clone();
+        require(member["role"] == "server", Failure::Ownership)?;
+        let records = super::join::published_records(context, &owner, &history, &member)?;
+        let node = member["member"]
+            .as_str()
+            .ok_or(Failure::Integrity)?
+            .to_owned();
+        let machine = member["machine"]
+            .as_str()
+            .ok_or(Failure::Integrity)?
+            .to_owned();
+        let mode = if export {
+            host_access::Mode::Export
+        } else {
+            host_access::Mode::Check
         };
-        let prepared = (|| {
-            require(context.member(machine, &connection, member["node_uid"].clone())? == *member, Failure::Trust)?;
-            let header = json!({"protocol":"broil-k3s-node","version":1,"action":"access","request_id":session::fresh()?,
-                "binding":binding,"remaining_ms":connection.deadline().saturating_duration_since(Instant::now()).as_millis().min(30000) as u64,
-                "recipe":recipe,"mode":mode});
-            let header = canonical(&header)?;
-            schema::validate(&header, "NodeAccessHeader", 32751)?;
-            Ok(header)
-        })();
-        let header = match prepared {
-            Ok(h) => h,
-            Err(f) => { row["transport"]=rpc::transport(&connection.close().await); return Err(f); }
+        let mut host = context.host(&machine, context.procedure_deadline())?;
+        let result = host_access::access_read(&mut host, &records, &node, mode).await;
+        row["transport"] = match host.last_step() {
+            Some(end) => json!({"exit":end.exit,"signal":end.signal}),
+            None => Value::Null,
         };
-        row["transport"]=json!({"dispatch":"possible","exit":null,"signal":null,"input_released":false,"staging_cleanup":"unknown"});
-        let output = connection.run_lifecycle(header.clone(), false).await.map_err(|_|Failure::Transport)?;
-        let o = &output.observation;
-        row["transport"]=rpc::transport(o);
-        require(o.failure.is_none() && o.remote_status == Some(0) && o.remote_signal.is_none() &&
-            !o.unresolved_input && !o.possible_staging_residue && output.stderr.bytes().is_empty(), Failure::Transport)?;
-        let range = frame(output.stdout.bytes(), &header, export)??;
+        let verified = match result {
+            Ok(verified) => verified,
+            Err(failure) => {
+                let (class, detail) = session::host_failure(&failure);
+                if class == Failure::Busy && detail == Some("writer") {
+                    busy = Some(machine);
+                }
+                return Err(class);
+            }
+        };
         context.check()?;
-        row["member"]=member["member"].clone();
-        row["operation"]=source.request["operation"].clone();
-        row["observed_ms"]=json!(session::now()?);
-        row["facts"]=json!({"cluster":owner["cluster"],"member":member,
-            "api_endpoint":context.selected.declaration.api.endpoint.supplied,"credential_identity":null,"expires_ms":null});
-        if !export {return Ok(None);}
-        let mut bytes=Zeroizing::new(Vec::new());
-        bytes.try_reserve_exact(range.len()).map_err(|_|Failure::Bound)?;
-        bytes.extend_from_slice(&output.stdout.bytes()[range]);
+        let cluster =
+            json!({"uid":verified.verified.cluster_uid,"ca_sha256":verified.verified.ca_sha256});
+        require(
+            cluster == owner["cluster"] && json!(verified.verified.node_uid) == member["node_uid"],
+            Failure::Ownership,
+        )?;
+        row["member"] = member["member"].clone();
+        row["observed_ms"] = json!(session::now()?);
+        row["facts"] = json!({"cluster":owner["cluster"],"member":member,
+            "api_endpoint":context.selected.declaration.api.endpoint.supplied,
+            "credential_identity":null,"expires_ms":null});
+        if !export {
+            return Ok(None);
+        }
+        let kubeconfig = verified.export.ok_or(Failure::Integrity)?;
+        let source = kubeconfig.bytes();
+        let mut bytes = Zeroizing::new(Vec::new());
+        bytes
+            .try_reserve_exact(source.len())
+            .map_err(|_| Failure::Bound)?;
+        bytes.extend_from_slice(source);
         Ok(Some(bytes))
-    }.await;
+    }
+    .await;
     let failure = read.as_ref().err().copied();
     row["failure"] = json!(failure.map(Failure::name));
-    row["cleanup_unknown"] = json!(
-        row["cleanup_unknown"] == true
-            || !row["transport"].is_null() && network::unclean(&row["transport"])
-    );
     AccessRead {
+        failure,
         row,
         material: read.ok().flatten(),
-        failure,
-        completion_unknown,
+        unclean: false,
         missing_cluster,
+        busy,
     }
 }
 
@@ -762,7 +364,6 @@ enum FileAction {
 }
 
 pub(crate) struct FileWork {
-
     temporary: String,
     parents: Vec<File>,
     parts: Vec<std::ffi::OsString>,
@@ -771,7 +372,6 @@ pub(crate) struct FileWork {
     publication: Arc<AtomicU8>,
     residue: Arc<AtomicBool>,
     failure: Option<Failure>,
-
 }
 
 impl Drop for FileWork {
@@ -802,7 +402,6 @@ impl FileWork {
         }
         require(!parts.is_empty(), Failure::Configuration)?;
         Ok(Self {
-
             temporary: format!(".broil-access-{}", session::fresh()?),
             parents: Vec::new(),
             parts,
@@ -811,10 +410,8 @@ impl FileWork {
             publication: Arc::new(AtomicU8::new(0)),
             residue: Arc::new(AtomicBool::new(false)),
             failure: None,
-
         })
     }
-
     fn identity(file: &File) -> Result<(u64, u64)> {
         let m = file.metadata().map_err(|_| Failure::Storage)?;
         Ok((m.dev(), m.ino()))
@@ -929,9 +526,7 @@ impl FileWork {
             let bytes = self.material.as_ref().ok_or(Failure::Integrity)?;
             require(!bytes.is_empty() && bytes.len() <= 65536, Failure::Bound)?;
             active.io(|| (&file).write_all(bytes))?;
-
             active.io(|| file.sync_all())?;
-
             self.recheck(active)?;
             let m = active.io(|| file.metadata())?;
             require(
@@ -976,7 +571,6 @@ impl FileWork {
             }
             self.residue.store(false, Ordering::Release);
             active.check()?;
-
             active.io(|| parent.sync_all())?;
             self.recheck(active)?;
             let found = active.sys(|| {
@@ -1036,7 +630,6 @@ impl FileWork {
             }
         };
         self.failure = result.as_ref().err().copied();
-
         result.map_err(|_| crate::images::Failure::Integrity)
     }
 }
@@ -1058,7 +651,6 @@ struct Destination {
     temporary: PathBuf,
     unknown: bool,
     publishing: bool,
-
 }
 
 impl Drop for Destination {
@@ -1072,7 +664,7 @@ impl Drop for Destination {
 }
 
 impl Destination {
-    fn new(path: PathBuf, context: &rpc::Context<'_>) -> Result<Self> {
+    fn new(path: PathBuf, context: &controller::Context<'_>) -> Result<Self> {
         let work = FileWork::new(path.clone())?;
         let ms = context
             .clock
@@ -1090,12 +682,11 @@ impl Destination {
             work: Some((work, Clock::new(ms)?)),
             unknown: false,
             publishing: false,
-
         })
     }
     async fn run(
         &mut self,
-        context: &rpc::Context<'_>,
+        context: &controller::Context<'_>,
         action: FileAction,
         material: Option<Zeroizing<Vec<u8>>>,
     ) -> Result<()> {
@@ -1134,7 +725,6 @@ impl Destination {
             let (work, result) = supervise::access_local(work, &mut clock, &cancelled, &permit);
             (PendingFile(work.map(|work| (work, clock, permit))), result)
         });
-
         let completed = tokio::select! {
             biased;
             _=context.policy.cancellation.cancelled(), if !closing => Err(Failure::Cancelled),

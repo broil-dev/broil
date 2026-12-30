@@ -4,9 +4,7 @@
 use std::collections::BTreeMap;
 
 use broil_core::error::{ConfigError, SchemaError};
-use broil_core::model::{AliasNode, BroilConfig, ConfigValue, EnvironmentConfig};
-use broil_core::segment::is_valid_alias_path_segment;
-use broil_core::tokens::tokenize_alias_command;
+use broil_core::model::{BroilConfig, ConfigValue, EnvironmentConfig};
 
 use crate::raw::RawValue;
 
@@ -15,7 +13,7 @@ const RESERVED_ENV_VARS: [&str; 2] = ["BROIL_ROOT", "BROIL_ENV"];
 const PROMPT_OWNED_ENV_VARS: [&str; 3] =
     ["BROIL_PROMPT_NAMES", "BROIL_PS1_BASE", "BROIL_LAST_STATUS"];
 
-pub(crate) fn validate(root: &RawValue) -> Result<BroilConfig, ConfigError> {
+pub(crate) fn validate(root: &RawValue, raw: &RawValue) -> Result<BroilConfig, ConfigError> {
     let RawValue::Map(pairs) = root else {
         unreachable!("load ensures a mapping root");
     };
@@ -23,16 +21,14 @@ pub(crate) fn validate(root: &RawValue) -> Result<BroilConfig, ConfigError> {
     for (key, value) in pairs {
         let name = string_key(key, "config root")?;
         match name {
-            "tools" => config.tools = crate::images::tools(value, "tools")?,
-            "aliases" => config.aliases = alias_map(value, "aliases")?,
             "scripts" => config.scripts = script_map(value, "scripts")?,
             "env_vars" => config.env_vars = env_var_map(value, "env_vars")?,
             "environments" => config.environments = environments(value)?,
             "secrets" => config.secrets = crate::secrets::validate(value, "secrets")?,
             "remote" => config.remote = crate::remote::root(value, "remote")?,
-            "images" => config.images = crate::images::images(value, "images")?,
-            "builders" => config.builders = crate::images::builders(value, "builders")?,
-            "registries" => config.registries = crate::images::registries(value, "registries")?,
+            "local_images" => {
+                config.local_images = crate::images::local_images(value, "local_images")?
+            }
             _ => {
                 return Err(schema(SchemaError::UnknownKey {
                     key_path: name.to_string(),
@@ -40,7 +36,10 @@ pub(crate) fn validate(root: &RawValue) -> Result<BroilConfig, ConfigError> {
             }
         }
     }
-    crate::remote::validate_references_and_routes(&config)?;
+    config.origins.jumps = crate::origins::inherited_jumps(&config, raw);
+    let candidates = crate::origins::machine_candidates(&config, raw);
+    config.origins.machines = crate::remote::validate_references_and_routes(&config, &candidates)?;
+    config.origins.targets = crate::origins::shared_targets(&config, raw)?;
     crate::k3s::select::validate_ownership(&config)?;
     config.normalized = normalized_config(root)?;
     Ok(config)
@@ -182,12 +181,6 @@ fn environments(value: &RawValue) -> Result<BTreeMap<String, EnvironmentConfig>,
             let section_path = format!("{env_path}.{section}");
             match section {
                 "k3s" => environment.k3s = crate::k3s::targets(env_value, &section_path)?,
-                "applications" => {
-                    environment.applications =
-                        crate::k3s::applications::applications(env_value, &section_path)?
-                }
-                "tools" => environment.tools = crate::images::tools(env_value, &section_path)?,
-                "aliases" => environment.aliases = alias_map(env_value, &section_path)?,
                 "scripts" => environment.scripts = script_map(env_value, &section_path)?,
                 "env_vars" => environment.env_vars = env_var_map(env_value, &section_path)?,
                 "secrets" => {
@@ -196,13 +189,6 @@ fn environments(value: &RawValue) -> Result<BTreeMap<String, EnvironmentConfig>,
                 "remote" => {
                     environment.remote = crate::remote::environment(env_value, &section_path)?
                 }
-                "images" => environment.images = crate::images::images(env_value, &section_path)?,
-                "builders" => {
-                    environment.builders = crate::images::builders(env_value, &section_path)?
-                }
-                "registries" => {
-                    environment.registries = crate::images::registries(env_value, &section_path)?
-                }
                 _ => {
                     return Err(schema(SchemaError::UnknownKey {
                         key_path: section_path,
@@ -210,7 +196,6 @@ fn environments(value: &RawValue) -> Result<BTreeMap<String, EnvironmentConfig>,
                 }
             }
         }
-        crate::k3s::applications::cross_check(&environment, name)?;
         environments.insert(name.to_string(), environment);
     }
     Ok(environments)
@@ -221,12 +206,11 @@ fn normalized_config(root: &RawValue) -> Result<ConfigValue, ConfigError> {
     let ConfigValue::Mapping(root) = &mut value else {
         unreachable!("load guarantees a mapping root");
     };
-    for section in ["aliases", "scripts", "env_vars", "environments"] {
+    for section in ["scripts", "env_vars", "environments", "local_images"] {
         materialize_mapping(root, section);
     }
     materialize_remote(root, false);
     materialize_secrets(root);
-    crate::images::normalize(root);
     if let Some(ConfigValue::Mapping(environments)) = root.get_mut("environments") {
         for environment in environments.values_mut() {
             if !matches!(environment, ConfigValue::Mapping(_)) {
@@ -235,12 +219,11 @@ fn normalized_config(root: &RawValue) -> Result<ConfigValue, ConfigError> {
             let ConfigValue::Mapping(environment) = environment else {
                 unreachable!()
             };
-            for section in ["aliases", "scripts", "env_vars", "applications"] {
+            for section in ["scripts", "env_vars"] {
                 materialize_mapping(environment, section);
             }
             materialize_remote(environment, true);
             materialize_secrets(environment);
-            crate::images::normalize(environment);
             crate::k3s::normalize(environment);
         }
     }
@@ -310,64 +293,6 @@ fn normalized_value(value: &RawValue, key_path: &str) -> Result<ConfigValue, Con
             ConfigValue::Mapping(map)
         }
     })
-}
-
-fn alias_map(value: &RawValue, key_path: &str) -> Result<BTreeMap<String, AliasNode>, ConfigError> {
-    let Some(pairs) = section_pairs(value, key_path)? else {
-        return Ok(BTreeMap::new());
-    };
-    alias_map_pairs(pairs, key_path)
-}
-
-fn alias_map_pairs(
-    pairs: &[(RawValue, RawValue)],
-    key_path: &str,
-) -> Result<BTreeMap<String, AliasNode>, ConfigError> {
-    let mut aliases = BTreeMap::new();
-    for (key, value) in pairs {
-        let segment = string_key(key, key_path)?;
-        if !is_valid_alias_path_segment(segment) {
-            return Err(schema(SchemaError::InvalidAliasPathSegment {
-                key_path: key_path.to_string(),
-                segment: segment.to_string(),
-            }));
-        }
-        let node_path = format!("{key_path}.{segment}");
-        let node = match value {
-            RawValue::Str(raw) => {
-                let tokens = tokenize_alias_command(raw).map_err(|error| {
-                    schema(SchemaError::AliasTokenization {
-                        key_path: node_path.clone(),
-                        error,
-                    })
-                })?;
-                if tokens.is_empty() {
-                    return Err(schema(SchemaError::EmptyAliasTokenList {
-                        key_path: node_path,
-                    }));
-                }
-                AliasNode::Leaf {
-                    raw: raw.clone(),
-                    tokens,
-                }
-            }
-            RawValue::Map(group_pairs) => {
-                if group_pairs.is_empty() {
-                    return Err(schema(SchemaError::EmptyAliasGroup {
-                        key_path: node_path,
-                    }));
-                }
-                AliasNode::Group(alias_map_pairs(group_pairs, &node_path)?)
-            }
-            _ => {
-                return Err(schema(SchemaError::NonStringValue {
-                    key_path: node_path,
-                }));
-            }
-        };
-        aliases.insert(segment.to_string(), node);
-    }
-    Ok(aliases)
 }
 
 fn materialize_secrets(map: &mut BTreeMap<String, ConfigValue>) {

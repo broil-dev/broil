@@ -64,7 +64,6 @@ pub struct Plaintext(Zeroizing<Vec<u8>>);
 impl Drop for Plaintext {
     fn drop(&mut self) {
         self.0.as_mut_slice().zeroize();
-
     }
 }
 
